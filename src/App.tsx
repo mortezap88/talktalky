@@ -31,6 +31,7 @@ import type {
 } from './types/talk';
 import { createId, dedupeById, normalizeThinkingLevelForModel } from './utils/formatters';
 import { processSelectedFiles } from './utils/fileAttachments';
+import { pendingVoiceStore } from './utils/pendingVoiceStore';
 import {
   analyzeActiveWindow,
   assembleContextPrompt,
@@ -58,6 +59,10 @@ import {
   STAGE3_SLOTS,
 } from './utils/memoryEngine';
 import { parseChatIntent, parseQaSuggestions, type ParsedQaSuggestion } from './utils/qaParser';
+import {
+  removeChatMessageAttachmentWithMemory,
+  removeChatMessageWithMemory,
+} from './utils/chatDeletion';
 
 const EMPTY_NOTE: NoteData = { title: '', body: '', tags: [], updatedAt: 0 };
 const EMPTY_TEXTBOOK: TextbookData = { title: '', body: '', images: [], updatedAt: 0 };
@@ -105,7 +110,7 @@ export default function App() {
     thinkingLevel: 'medium',
     themeMode: 'system',
     chatModel: 'gemini-4-hydrogen',
-    sttModel: 'gemini-3.5-flash-lite',
+    sttModel: 'gemini-3.5-transcribe',
   });
 
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -137,6 +142,13 @@ export default function App() {
   memoryRef.current = memoryByChat;
   const chatsRef = useRef(chats);
   chatsRef.current = chats;
+  const notesRef = useRef(notesByChat);
+  notesRef.current = notesByChat;
+  const textbooksRef = useRef(textbooksByChat);
+  textbooksRef.current = textbooksByChat;
+  const questionsRef = useRef(questionsByChat);
+  questionsRef.current = questionsByChat;
+  const contextLoadSeqRef = useRef<Record<string, number>>({});
 
   // Apply theme mode & listen to OS preference when 'system'
   useEffect(() => {
@@ -149,6 +161,9 @@ export default function App() {
   }, [settings.themeMode]);
 
   const loadChatContextData = useCallback(async (chatId: string) => {
+    const seq = (contextLoadSeqRef.current[chatId] ?? 0) + 1;
+    contextLoadSeqRef.current[chatId] = seq;
+
     const [note, questions, memory, cards, loadedTextbook] = await Promise.all([
       talkApi.kvGet<NoteData>(`note:${chatId}`),
       talkApi.kvGet<StoredQuestion[]>(`questions:${chatId}`),
@@ -157,17 +172,23 @@ export default function App() {
       talkApi.kvGet<TextbookData>(`textbook:${chatId}`),
     ]);
 
-    setNotesByChat((prev) => ({ ...prev, [chatId]: note ?? { ...EMPTY_NOTE, updatedAt: Date.now() } }));
-    setQuestionsByChat((prev) => ({ ...prev, [chatId]: Array.isArray(questions) ? questions : [] }));
-    setMemoryByChat((prev) => ({
-      ...prev,
-      [chatId]: memory && memory.version === 2 ? memory : createEmptyMemory(),
-    }));
+    if (contextLoadSeqRef.current[chatId] !== seq) return;
+
+    const resolvedNote = note ?? { ...EMPTY_NOTE, updatedAt: Date.now() };
+    const resolvedQuestions = Array.isArray(questions) ? questions : [];
+    const resolvedMemory = memory && memory.version === 2 ? memory : createEmptyMemory();
+    const resolvedTextbook = loadedTextbook ?? { ...EMPTY_TEXTBOOK };
+
+    notesRef.current = { ...notesRef.current, [chatId]: resolvedNote };
+    questionsRef.current = { ...questionsRef.current, [chatId]: resolvedQuestions };
+    memoryRef.current = { ...memoryRef.current, [chatId]: resolvedMemory };
+    textbooksRef.current = { ...textbooksRef.current, [chatId]: resolvedTextbook };
+
+    setNotesByChat((prev) => ({ ...prev, [chatId]: resolvedNote }));
+    setQuestionsByChat((prev) => ({ ...prev, [chatId]: resolvedQuestions }));
+    setMemoryByChat((prev) => ({ ...prev, [chatId]: resolvedMemory }));
     setCardsByChat((prev) => ({ ...prev, [chatId]: cards }));
-    setTextbooksByChat((prev) => ({
-      ...prev,
-      [chatId]: loadedTextbook ?? { ...EMPTY_TEXTBOOK },
-    }));
+    setTextbooksByChat((prev) => ({ ...prev, [chatId]: resolvedTextbook }));
   }, []);
 
 
@@ -311,12 +332,16 @@ export default function App() {
       setIsDrawerOpen(false);
     }
     if (
-      !notesByChat[chatId] ||
-      !memoryByChat[chatId] ||
-      !questionsByChat[chatId] ||
-      !textbooksByChat[chatId]
+      !notesRef.current[chatId] ||
+      !memoryRef.current[chatId] ||
+      !questionsRef.current[chatId] ||
+      !textbooksRef.current[chatId]
     ) {
-      await loadChatContextData(chatId);
+      try {
+        await loadChatContextData(chatId);
+      } catch (err) {
+        setErrorBanner((err as Error).message || 'Failed to load chat data.');
+      }
     }
   };
 
@@ -345,6 +370,7 @@ export default function App() {
   const handleDeleteChat = async (chatId: string) => {
     try {
       await talkApi.deleteChat(chatId);
+      void pendingVoiceStore.deleteByChatId(chatId).catch(() => {});
       setNotesByChat((prev) => {
         const next = { ...prev };
         delete next[chatId];
@@ -381,7 +407,7 @@ export default function App() {
         return next;
       });
 
-      const remaining = chats.filter((c) => c.id !== chatId);
+      const remaining = chatsRef.current.filter((c) => c.id !== chatId);
       if (remaining.length === 0) {
         const fresh = await talkApi.createChat('New study chat');
         setChats([fresh]);
@@ -399,20 +425,27 @@ export default function App() {
     }
   };
 
+  const handleDraftNoteChange = (chatId: string, nextNote: NoteData) => {
+    notesRef.current = { ...notesRef.current, [chatId]: nextNote };
+    setNotesByChat((prev) => ({ ...prev, [chatId]: nextNote }));
+  };
+
   const handleSaveNote = async (chatId: string, nextNote: NoteData) => {
+    notesRef.current = { ...notesRef.current, [chatId]: nextNote };
     setNotesByChat((prev) => ({ ...prev, [chatId]: nextNote }));
     await talkApi.kvSet(`note:${chatId}`, nextNote);
   };
 
   const handleSaveTextbook = async (chatId: string, next: TextbookData) => {
+    textbooksRef.current = { ...textbooksRef.current, [chatId]: next };
     setTextbooksByChat((prev) => ({ ...prev, [chatId]: next }));
     await talkApi.kvSet(`textbook:${chatId}`, next);
   };
 
   // Question + Flashcards synchronization helpers
   const addQuestionAndCard = async (chatId: string, question: string, answer: string) => {
-    const chatTitle = chats.find((c) => c.id === chatId)?.title || 'General Study';
-    const existing = questionsByChat[chatId] || [];
+    const chatTitle = chatsRef.current.find((c) => c.id === chatId)?.title || 'General Study';
+    const existing = questionsRef.current[chatId] || [];
     const duplicate = existing.find(
       (q) => q.question.trim().toLowerCase() === question.trim().toLowerCase()
     );
@@ -428,6 +461,7 @@ export default function App() {
       updatedAt: now,
     };
     const nextList = [...existing, optimisticQ];
+    questionsRef.current = { ...questionsRef.current, [chatId]: nextList };
     setQuestionsByChat((prev) => ({ ...prev, [chatId]: nextList }));
 
     try {
@@ -438,20 +472,18 @@ export default function App() {
         answer,
         subject: chatTitle,
       });
-      const syncedList = nextList.map((q) => (q.id === qId ? { ...q, flashcardId: card.id } : q));
-      setQuestionsByChat((prev) => ({
-        ...prev,
-        [chatId]: (prev[chatId] || syncedList).map((q) =>
-          q.id === qId ? { ...q, flashcardId: card.id } : q
-        ),
-      }));
+      const latestForChat = questionsRef.current[chatId] || nextList;
+      const syncedList = latestForChat.map((q) =>
+        q.id === qId ? { ...q, flashcardId: card.id } : q
+      );
+      questionsRef.current = { ...questionsRef.current, [chatId]: syncedList };
+      setQuestionsByChat((prev) => ({ ...prev, [chatId]: syncedList }));
       setCardsByChat((prev) => ({ ...prev, [chatId]: [...(prev[chatId] || []), card] }));
       await talkApi.kvSet(`questions:${chatId}`, syncedList);
     } catch (err) {
-      setQuestionsByChat((prev) => ({
-        ...prev,
-        [chatId]: (prev[chatId] || []).filter((q) => q.id !== qId),
-      }));
+      const rolledBack = (questionsRef.current[chatId] || []).filter((q) => q.id !== qId);
+      questionsRef.current = { ...questionsRef.current, [chatId]: rolledBack };
+      setQuestionsByChat((prev) => ({ ...prev, [chatId]: rolledBack }));
       throw err;
     }
   };
@@ -462,13 +494,14 @@ export default function App() {
     question: string,
     answer: string
   ) => {
-    const existing = questionsByChat[chatId] || [];
+    const existing = questionsRef.current[chatId] || [];
     const target = existing.find((q) => q.id === questionId);
     if (!target) return;
 
     const nextList = existing.map((q) =>
       q.id === questionId ? { ...q, question, answer, updatedAt: Date.now() } : q
     );
+    questionsRef.current = { ...questionsRef.current, [chatId]: nextList };
     setQuestionsByChat((prev) => ({ ...prev, [chatId]: nextList }));
     await talkApi.kvSet(`questions:${chatId}`, nextList);
 
@@ -482,11 +515,12 @@ export default function App() {
   };
 
   const deleteQuestionAndCard = async (chatId: string, questionId: string) => {
-    const existing = questionsByChat[chatId] || [];
+    const existing = questionsRef.current[chatId] || [];
     const target = existing.find((q) => q.id === questionId);
     if (!target) return;
 
     const nextList = existing.filter((q) => q.id !== questionId);
+    questionsRef.current = { ...questionsRef.current, [chatId]: nextList };
     setQuestionsByChat((prev) => ({ ...prev, [chatId]: nextList }));
     await talkApi.kvSet(`questions:${chatId}`, nextList);
 
@@ -910,13 +944,79 @@ export default function App() {
     }
   };
 
+  const applyChatMessageRemovalResult = async (
+    chatId: string,
+    prevMessages: ChatMessage[],
+    prevMemory: ChatMemory,
+    nextResult: ReturnType<typeof removeChatMessageWithMemory>
+  ) => {
+    if (!nextResult.deleted) return;
+    setErrorBanner(null);
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === chatId ? { ...c, messages: nextResult.messages, updatedAt: Date.now() } : c
+      )
+    );
+    if (nextResult.memoryChanged) {
+      memoryRef.current = { ...memoryRef.current, [chatId]: nextResult.memory };
+      setMemoryByChat((prev) => ({ ...prev, [chatId]: nextResult.memory }));
+    }
+    try {
+      await talkApi.updateChat(chatId, { messages: nextResult.messages });
+      if (nextResult.memoryChanged) {
+        await talkApi.kvSet(`memory:${chatId}`, nextResult.memory);
+      }
+    } catch (err) {
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, messages: prevMessages } : c))
+      );
+      if (nextResult.memoryChanged) {
+        memoryRef.current = { ...memoryRef.current, [chatId]: prevMemory };
+        setMemoryByChat((prev) => ({ ...prev, [chatId]: prevMemory }));
+      }
+      setErrorBanner((err as Error).message || 'Failed to delete message.');
+    }
+  };
+
+  const handleDeleteChatMessage = async (messageId: string) => {
+    if (!activeChat) return;
+    const targetChat = chatsRef.current.find((c) => c.id === activeChat.id) ?? activeChat;
+    const chatId = targetChat.id;
+    const prevMessages = targetChat.messages;
+    const prevMemory = memoryRef.current[chatId] || createEmptyMemory();
+    const res = removeChatMessageWithMemory(prevMessages, prevMemory, messageId);
+    await applyChatMessageRemovalResult(chatId, prevMessages, prevMemory, res);
+  };
+
+  const handleDeleteChatMessageAttachment = async (
+    messageId: string,
+    attachmentId: string
+  ) => {
+    if (!activeChat) return;
+    const targetChat = chatsRef.current.find((c) => c.id === activeChat.id) ?? activeChat;
+    const chatId = targetChat.id;
+    const prevMessages = targetChat.messages;
+    const prevMemory = memoryRef.current[chatId] || createEmptyMemory();
+    const res = removeChatMessageAttachmentWithMemory(
+      prevMessages,
+      prevMemory,
+      messageId,
+      attachmentId
+    );
+    await applyChatMessageRemovalResult(chatId, prevMessages, prevMemory, res);
+  };
+
   const handleSendMessage = async (
     text: string,
     attachments: ChatAttachment[],
-    useWebSearch: boolean
+    useWebSearch: boolean,
+    onDispatched?: () => void
   ) => {
     if (!activeChat) return;
-    const chatId = activeChat.id;
+    const targetChat = chatsRef.current.find((c) => c.id === activeChat.id) ?? activeChat;
+    const chatId = targetChat.id;
+    const prevMessages = targetChat.messages;
+    const prevTitle = targetChat.title;
     setErrorBanner(null);
 
     const userMsg: ChatMessage = {
@@ -927,11 +1027,11 @@ export default function App() {
       attachments: attachments.length > 0 ? attachments : undefined,
     };
 
-    const messagesWithUser = [...activeChat.messages, userMsg];
+    const messagesWithUser = [...prevMessages, userMsg];
     const nextTitle =
-      activeChat.messages.length === 0 && activeChat.title.startsWith('Study Session')
-        ? text.slice(0, 42) || activeChat.title
-        : activeChat.title;
+      prevMessages.length === 0 && prevTitle.startsWith('Study Session')
+        ? text.slice(0, 42) || prevTitle
+        : prevTitle;
 
     setChats((prev) =>
       prev.map((c) =>
@@ -940,57 +1040,79 @@ export default function App() {
           : c
       )
     );
-    await talkApi.updateChat(chatId, { title: nextTitle, messages: messagesWithUser });
+    try {
+      await talkApi.updateChat(chatId, { title: nextTitle, messages: messagesWithUser });
+    } catch (err) {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? {
+                ...c,
+                title: prevTitle,
+                messages: c.messages.filter((m) => m.id !== userMsg.id),
+              }
+            : c
+        )
+      );
+      setErrorBanner((err as Error).message || 'Failed to save your message.');
+      throw err;
+    }
+    onDispatched?.();
 
     // Check direct chat intents (no AI call)
     const intent = parseChatIntent(text);
     if (intent && attachments.length === 0) {
-      let confirmation: string | null = null;
-      if (intent.type === 'add_last_question') {
-        const lastAssistant = [...activeChat.messages]
-          .reverse()
-          .find((m) => m.role === 'assistant' && !m.memoryStage);
-        const parsed = lastAssistant ? parseQaSuggestions(lastAssistant.content) : [];
-        const existing = questionsByChat[chatId] || [];
-        const nextToAdd = parsed.find(
-          (p) => !existing.some((q) => q.question.trim().toLowerCase() === p.question.trim().toLowerCase())
-        ) ?? parsed[0];
-        if (nextToAdd) {
-          await addQuestionAndCard(chatId, nextToAdd.question, nextToAdd.answer);
-          confirmation = `Saved question to your Questions list and created an EXAM flashcard:\n"${nextToAdd.question}"`;
+      try {
+        let confirmation: string | null = null;
+        if (intent.type === 'add_last_question') {
+          const lastAssistant = [...prevMessages]
+            .reverse()
+            .find((m) => m.role === 'assistant' && !m.memoryStage);
+          const parsed = lastAssistant ? parseQaSuggestions(lastAssistant.content) : [];
+          const existing = questionsRef.current[chatId] || [];
+          const nextToAdd = parsed.find(
+            (p) => !existing.some((q) => q.question.trim().toLowerCase() === p.question.trim().toLowerCase())
+          ) ?? parsed[0];
+          if (nextToAdd) {
+            await addQuestionAndCard(chatId, nextToAdd.question, nextToAdd.answer);
+            confirmation = `Saved question to your Questions list and created an EXAM flashcard:\n"${nextToAdd.question}"`;
+          }
+        } else if (intent.type === 'delete_question') {
+          const list = questionsRef.current[chatId] || [];
+          const target = list[intent.index - 1];
+          if (target) {
+            await deleteQuestionAndCard(chatId, target.id);
+            confirmation = `Deleted question ${intent.index}: "${target.question}"`;
+          } else {
+            confirmation = `Question ${intent.index} does not exist (there are ${list.length} saved questions).`;
+          }
+        } else if (intent.type === 'change_question') {
+          const list = questionsRef.current[chatId] || [];
+          const target = list[intent.index - 1];
+          if (target) {
+            await updateQuestionAndCard(chatId, target.id, intent.newQuestion, target.answer);
+            confirmation = `Updated question ${intent.index} to:\n"${intent.newQuestion}"`;
+          } else {
+            confirmation = `Question ${intent.index} does not exist (there are ${list.length} saved questions).`;
+          }
         }
-      } else if (intent.type === 'delete_question') {
-        const list = questionsByChat[chatId] || [];
-        const target = list[intent.index - 1];
-        if (target) {
-          await deleteQuestionAndCard(chatId, target.id);
-          confirmation = `Deleted question ${intent.index}: "${target.question}"`;
-        } else {
-          confirmation = `Question ${intent.index} does not exist (there are ${list.length} saved questions).`;
-        }
-      } else if (intent.type === 'change_question') {
-        const list = questionsByChat[chatId] || [];
-        const target = list[intent.index - 1];
-        if (target) {
-          await updateQuestionAndCard(chatId, target.id, intent.newQuestion, target.answer);
-          confirmation = `Updated question ${intent.index} to:\n"${intent.newQuestion}"`;
-        } else {
-          confirmation = `Question ${intent.index} does not exist (there are ${list.length} saved questions).`;
-        }
-      }
 
-      if (confirmation !== null) {
-        const replyMsg: ChatMessage = {
-          id: createId('msg'),
-          role: 'assistant',
-          content: confirmation,
-          createdAt: Date.now(),
-        };
-        const updatedMessages = [...messagesWithUser, replyMsg];
-        setChats((prev) =>
-          prev.map((c) => (c.id === chatId ? { ...c, messages: updatedMessages, updatedAt: Date.now() } : c))
-        );
-        await talkApi.updateChat(chatId, { messages: updatedMessages });
+        if (confirmation !== null) {
+          const replyMsg: ChatMessage = {
+            id: createId('msg'),
+            role: 'assistant',
+            content: confirmation,
+            createdAt: Date.now(),
+          };
+          const updatedMessages = [...messagesWithUser, replyMsg];
+          setChats((prev) =>
+            prev.map((c) => (c.id === chatId ? { ...c, messages: updatedMessages, updatedAt: Date.now() } : c))
+          );
+          await talkApi.updateChat(chatId, { messages: updatedMessages });
+          return;
+        }
+      } catch (err) {
+        setErrorBanner((err as Error).message || 'Failed to update saved questions.');
         return;
       }
     }
@@ -1042,9 +1164,9 @@ export default function App() {
 
     const assembled = assembleContextPrompt({
       memory: memoryForContext,
-      note: notesByChat[chatId],
-      textbook: textbooksByChat[chatId] || EMPTY_TEXTBOOK,
-      questions: questionsByChat[chatId] || [],
+      note: notesRef.current[chatId],
+      textbook: textbooksRef.current[chatId] || EMPTY_TEXTBOOK,
+      questions: questionsRef.current[chatId] || [],
       messages: messagesWithUser,
       extraSystemNotices,
     });
@@ -1095,7 +1217,11 @@ export default function App() {
                 c.id === chatId ? { ...c, messages: finalMessages, updatedAt: Date.now() } : c
               )
             );
-            await talkApi.updateChat(chatId, { messages: finalMessages });
+            try {
+              await talkApi.updateChat(chatId, { messages: finalMessages });
+            } catch (err) {
+              setErrorBanner((err as Error).message || 'Failed to save assistant reply.');
+            }
 
             // Background compaction runs after reply is saved & composer unlocks
             if (needsCompaction(finalMessages, memoryRef.current[chatId] || createEmptyMemory())) {
@@ -1208,9 +1334,34 @@ export default function App() {
     window.addEventListener('pointerup', onPointerUp);
   };
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const rootStyle = document.documentElement.style;
+    const syncViewportHeight = () => {
+      const vv = window.visualViewport;
+      if (!vv) {
+        rootStyle.removeProperty('--app-dvh');
+        return;
+      }
+      if (Math.abs((vv.scale ?? 1) - 1) > 0.05) {
+        rootStyle.removeProperty('--app-dvh');
+        return;
+      }
+      rootStyle.setProperty('--app-dvh', `${Math.round(vv.height)}px`);
+    };
+    syncViewportHeight();
+    window.addEventListener('resize', syncViewportHeight);
+    window.visualViewport?.addEventListener('resize', syncViewportHeight);
+    return () => {
+      window.removeEventListener('resize', syncViewportHeight);
+      window.visualViewport?.removeEventListener('resize', syncViewportHeight);
+      rootStyle.removeProperty('--app-dvh');
+    };
+  }, []);
+
   if (!isAuthReady) {
     return (
-      <div className="h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm text-slate-500 dark:text-slate-400">
+      <div className="h-full flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm text-slate-500 dark:text-slate-400">
         Connecting to study workspace…
       </div>
     );
@@ -1227,7 +1378,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="h-full flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
       <div className="relative flex-1 min-h-0 flex">
         <ChatManagerDrawer
           chats={chats}
@@ -1320,6 +1471,8 @@ export default function App() {
                     onClearWebSearch={() => setWebSearchArmed(false)}
                     onSendMessage={handleSendMessage}
                     onCancelStream={handleCancelStream}
+                    onDeleteMessage={handleDeleteChatMessage}
+                    onDeleteMessageAttachment={handleDeleteChatMessageAttachment}
                     onToggleSuggestedQa={handleToggleSuggestedQa}
                     onTranscribeAudio={async (blob, previousTranscript) => {
                       const res = await talkApi.transcribeAudio(blob, { previousTranscript });
@@ -1363,6 +1516,7 @@ export default function App() {
                       chatId={activeChat.id}
                       note={activeNote}
                       onSaveNote={handleSaveNote}
+                      onNoteDraftChange={handleDraftNoteChange}
                     />
                   ) : activeTab === 'textbook' ? (
                     <TextbookTab

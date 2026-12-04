@@ -64,7 +64,7 @@ test('LocalWorkspaceStore seeds initial workspace on first load and persists mut
   assert.equal(reloadedSettings.themeMode, 'dark');
   assert.equal(reloadedSettings.geminiModel, 'gemini-3.8-flash');
   assert.equal(reloadedSettings.thinkingLevel, 'high');
-  assert.equal(reloadedSettings.sttModel, 'gemini-3.5-flash-lite');
+  assert.equal(reloadedSettings.sttModel, 'gemini-3.5-transcribe');
 });
 
 test('LocalWorkspaceStore deletes chat and cascades to KV entries and flashcards', async () => {

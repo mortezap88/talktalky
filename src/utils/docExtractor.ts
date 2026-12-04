@@ -1,3 +1,5 @@
+import mammothPkg from 'mammoth';
+
 export type SupportedFileKind = 'image' | 'pdf' | 'docx' | 'legacy_doc' | 'text' | 'unsupported';
 
 export const IMAGE_EXT_RE =
@@ -469,9 +471,8 @@ export function convertDocxHtmlToMarkdown(html: string): DocxExtractionResult {
 }
 
 export async function extractDocxContent(file: File): Promise<DocxExtractionResult> {
-  const mammothModule = await import('mammoth');
   const mammoth =
-    (mammothModule as unknown as { default?: typeof mammothModule }).default ?? mammothModule;
+    (mammothPkg as unknown as { default?: typeof mammothPkg }).default ?? mammothPkg;
   const arrayBuffer = await file.arrayBuffer();
   const result = await mammoth.convertToHtml({ arrayBuffer });
   const converted = convertDocxHtmlToMarkdown(result.value || '');

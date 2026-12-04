@@ -421,11 +421,15 @@ export class TalkStore {
   updateCard(id: string, patch: Partial<Pick<FlashcardItem, 'question' | 'answer' | 'status' | 'subject'>>): FlashcardItem | null {
     const idx = this.data.cards.findIndex((c) => c.id === id);
     if (idx === -1) return null;
+    const validStatus =
+      patch.status && ['NEW', 'LEARNING', 'MASTERED'].includes(patch.status)
+        ? patch.status
+        : undefined;
     this.data.cards[idx] = {
       ...this.data.cards[idx],
       ...(typeof patch.question === 'string' ? { question: patch.question } : {}),
       ...(typeof patch.answer === 'string' ? { answer: patch.answer } : {}),
-      ...(patch.status ? { status: patch.status } : {}),
+      ...(validStatus ? { status: validStatus } : {}),
       ...(typeof patch.subject === 'string' ? { subject: patch.subject } : {}),
       updatedAt: Date.now(),
     };

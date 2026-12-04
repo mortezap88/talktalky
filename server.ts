@@ -1,9 +1,10 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { TalkStore } from './server/store.ts';
+import { assertPublicHttpUrl } from './server/urlGuard.ts';
 import {
   analyzeTextbookPagesWithGemini,
   analyzeTextbookPageWithGemini,
@@ -148,10 +149,18 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/cards/:id', (req, res) => {
+    const rawStatus = req.body?.status;
+    if (
+      rawStatus !== undefined &&
+      !['NEW', 'LEARNING', 'MASTERED'].includes(String(rawStatus))
+    ) {
+      res.status(400).json({ error: 'Invalid card status' });
+      return;
+    }
     const updated = store.updateCard(req.params.id, {
       question: typeof req.body?.question === 'string' ? req.body.question : undefined,
       answer: typeof req.body?.answer === 'string' ? req.body.answer : undefined,
-      status: req.body?.status,
+      status: rawStatus,
       subject: typeof req.body?.subject === 'string' ? req.body.subject : undefined,
     });
     if (!updated) {
@@ -172,6 +181,39 @@ async function startServer(): Promise<void> {
 
   app.get('/api/subjects', (_req, res) => {
     res.json({ subjects: store.listSubjects() });
+  });
+
+  // Health & real outbound internet connectivity probe
+  app.get('/api/health', async (req, res) => {
+    if (req.query.internet !== '1') {
+      res.json({ ok: true });
+      return;
+    }
+    const probeUrls = [
+      'https://www.gstatic.com/generate_204',
+      'https://generativelanguage.googleapis.com',
+    ];
+    try {
+      await Promise.any(
+        probeUrls.map((probeUrl) =>
+          fetch(probeUrl, {
+            method: 'HEAD',
+            signal: AbortSignal.timeout(2500),
+          }).then((upstream) => {
+            // Any HTTP response proves DNS, TLS, and internet routing work
+            void upstream.body?.cancel().catch(() => {});
+            return true;
+          })
+        )
+      );
+      res.json({ ok: true, online: true });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        online: false,
+        error: 'No internet connection detected. Connect to the internet before recording.',
+      });
+    }
   });
 
   // Settings
@@ -667,20 +709,21 @@ async function startServer(): Promise<void> {
     }
 
     const validUrls: string[] = [];
+    let firstUrlError = '';
     for (const raw of urls.slice(0, 5)) {
-      if (typeof raw !== 'string') continue;
+      if (typeof raw !== 'string' || !raw.trim()) continue;
       try {
-        const parsed = new URL(raw.trim());
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          validUrls.push(parsed.href);
+        const parsed = await assertPublicHttpUrl(raw);
+        validUrls.push(parsed.href);
+      } catch (err) {
+        if (!firstUrlError) {
+          firstUrlError = err instanceof Error ? err.message : 'Invalid website URL.';
         }
-      } catch {
-        // Skip invalid URL entries
       }
     }
 
     if (validUrls.length === 0) {
-      res.status(400).json({ error: 'No valid http(s) website URLs provided.' });
+      res.status(400).json({ error: firstUrlError || 'No valid public http(s) website URLs provided.' });
       return;
     }
 
@@ -857,11 +900,43 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // JSON error handler for API upload / body-parser / validation failures
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'Uploaded file exceeds the 20 MB limit.' });
+        return;
+      }
+      res.status(400).json({ error: err.message || 'Invalid multipart upload.' });
+      return;
+    }
+    const typedErr = err as { type?: string; status?: number; message?: string };
+    if (typedErr?.type === 'entity.too.large' || typedErr?.status === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    if (err instanceof SyntaxError && typedErr?.status === 400) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (req.path.startsWith('/api/')) {
+      res.status(typedErr?.status && typedErr.status >= 400 ? typedErr.status : 500).json({
+        error: typedErr?.message || 'Internal server error.',
+      });
+      return;
+    }
+    next(err);
+  });
+
   // Frontend Vite / static middleware
   if (process.env.NODE_ENV !== 'production') {
     const { createServer } = await import('vite');
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -878,9 +953,12 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Talk study tutor server listening on http://localhost:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.requestTimeout = 120000;
 }
 
 startServer().catch((err) => {

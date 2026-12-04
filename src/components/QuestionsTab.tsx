@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Pencil, Plus, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { FlashcardItem, StoredQuestion } from '../types/talk';
 import { isRedoShortcut, isUndoShortcut } from '../utils/undoHistory';
 import { RichInlineText } from './RichMessage';
@@ -36,6 +36,8 @@ export function QuestionsTab({
     question: string;
     answer: string;
   } | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const questionsRef = useRef(questions);
@@ -98,8 +100,11 @@ export function QuestionsTab({
         e.preventDefault();
         historyRef.current.future.unshift(action);
 
+        const onUndoErr = (err: unknown) => {
+          setErrorMsg((err as Error)?.message || 'Undo failed to save.');
+        };
         if (action.type === 'delete') {
-          void callbacksRef.current.onAddQuestion(action.question, action.answer).catch(() => {});
+          void callbacksRef.current.onAddQuestion(action.question, action.answer).catch(onUndoErr);
         } else if (action.type === 'add') {
           const match = questionsRef.current.find(
             (q) =>
@@ -107,7 +112,7 @@ export function QuestionsTab({
               q.answer.trim() === action.answer.trim()
           );
           if (match) {
-            void callbacksRef.current.onDeleteQuestion(match.id).catch(() => {});
+            void callbacksRef.current.onDeleteQuestion(match.id).catch(onUndoErr);
           }
         } else if (action.type === 'edit') {
           const match = questionsRef.current.find(
@@ -118,7 +123,7 @@ export function QuestionsTab({
           if (match) {
             void callbacksRef.current
               .onUpdateQuestion(match.id, action.prevQuestion, action.prevAnswer)
-              .catch(() => {});
+              .catch(onUndoErr);
           }
         }
       } else if (redoPressed) {
@@ -127,6 +132,9 @@ export function QuestionsTab({
         e.preventDefault();
         historyRef.current.past.push(action);
 
+        const onRedoErr = (err: unknown) => {
+          setErrorMsg((err as Error)?.message || 'Redo failed to save.');
+        };
         if (action.type === 'delete') {
           const match = questionsRef.current.find(
             (q) =>
@@ -134,10 +142,10 @@ export function QuestionsTab({
               q.answer.trim() === action.answer.trim()
           );
           if (match) {
-            void callbacksRef.current.onDeleteQuestion(match.id).catch(() => {});
+            void callbacksRef.current.onDeleteQuestion(match.id).catch(onRedoErr);
           }
         } else if (action.type === 'add') {
-          void callbacksRef.current.onAddQuestion(action.question, action.answer).catch(() => {});
+          void callbacksRef.current.onAddQuestion(action.question, action.answer).catch(onRedoErr);
         } else if (action.type === 'edit') {
           const match = questionsRef.current.find(
             (q) =>
@@ -147,7 +155,7 @@ export function QuestionsTab({
           if (match) {
             void callbacksRef.current
               .onUpdateQuestion(match.id, action.nextQuestion, action.nextAnswer)
-              .catch(() => {});
+              .catch(onRedoErr);
           }
         }
       }
@@ -158,39 +166,52 @@ export function QuestionsTab({
   }, [editing]);
 
   const handleSaveDialog = async () => {
-    if (!editing) return;
+    if (!editing || isSaving) return;
     const q = editing.question.trim();
     const a = editing.answer.trim();
     if (!q) return;
-    if (editing.mode === 'add') {
-      await onAddQuestion(q, a);
-      historyRef.current.past.push({ type: 'add', question: q, answer: a });
-      historyRef.current.future = [];
-    } else if (editing.id) {
-      const prev = questions.find((item) => item.id === editing.id);
-      await onUpdateQuestion(editing.id, q, a);
-      if (prev && (prev.question !== q || prev.answer !== a)) {
-        historyRef.current.past.push({
-          type: 'edit',
-          prevQuestion: prev.question,
-          prevAnswer: prev.answer,
-          nextQuestion: q,
-          nextAnswer: a,
-        });
+    setErrorMsg(null);
+    setIsSaving(true);
+    try {
+      if (editing.mode === 'add') {
+        await onAddQuestion(q, a);
+        historyRef.current.past.push({ type: 'add', question: q, answer: a });
         historyRef.current.future = [];
+      } else if (editing.id) {
+        const prev = questions.find((item) => item.id === editing.id);
+        await onUpdateQuestion(editing.id, q, a);
+        if (prev && (prev.question !== q || prev.answer !== a)) {
+          historyRef.current.past.push({
+            type: 'edit',
+            prevQuestion: prev.question,
+            prevAnswer: prev.answer,
+            nextQuestion: q,
+            nextAnswer: a,
+          });
+          historyRef.current.future = [];
+        }
       }
+      setEditing(null);
+    } catch (err) {
+      setErrorMsg((err as Error).message || 'Could not save question. Please try again.');
+    } finally {
+      setIsSaving(false);
     }
-    setEditing(null);
   };
 
   const handleDeleteQuestion = async (item: StoredQuestion) => {
-    await onDeleteQuestion(item.id);
-    historyRef.current.past.push({
-      type: 'delete',
-      question: item.question,
-      answer: item.answer,
-    });
-    historyRef.current.future = [];
+    setErrorMsg(null);
+    try {
+      await onDeleteQuestion(item.id);
+      historyRef.current.past.push({
+        type: 'delete',
+        question: item.question,
+        answer: item.answer,
+      });
+      historyRef.current.future = [];
+    } catch (err) {
+      setErrorMsg((err as Error).message || 'Could not delete question. Please try again.');
+    }
   };
 
   return (
@@ -210,13 +231,36 @@ export function QuestionsTab({
           </div>
           <button
             type="button"
-            onClick={() => setEditing({ mode: 'add', question: '', answer: '' })}
+            onClick={() => {
+              setErrorMsg(null);
+              setEditing({ mode: 'add', question: '', answer: '' });
+            }}
             className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add question</span>
           </button>
         </div>
+
+        {errorMsg ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMsg(null)}
+              aria-label="Dismiss question error"
+              className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-900/60 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : null}
 
         {questions.length === 0 ? (
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-2">
@@ -355,17 +399,18 @@ export function QuestionsTab({
               <button
                 type="button"
                 onClick={() => setEditing(null)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                disabled={isSaving}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 disabled:opacity-45"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={!editing.question.trim()}
-                onClick={handleSaveDialog}
+                disabled={!editing.question.trim() || isSaving}
+                onClick={() => void handleSaveDialog()}
                 className="px-4 py-2 rounded-lg text-sm font-medium bg-sky-600 hover:bg-sky-700 disabled:opacity-45 text-white"
               >
-                Save question
+                {isSaving ? 'Saving…' : 'Save question'}
               </button>
             </div>
           </div>

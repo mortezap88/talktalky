@@ -57,15 +57,23 @@ import {
 } from '../utils/textbookImages';
 import {
   appendDroppedTextToTextbook,
+  applyHierarchyEnterKey,
+  applyHierarchyTabKey,
   applyLineDraggedFigurePlacement,
   buildDragBaseFlow,
+  buildHierarchyTree,
+  classifyBoxGroupVariant,
+  classifyTextBlockHeadingMeta,
   cleanConsistentFigureCaption,
   coalesceAdjacentTextBlocks,
+  computeTextbookBlockHierarchy,
   dedupeAdjacentFigureCaptions,
   extractStandaloneUrlsFromPaste,
   extractUrlsFromDropData,
   formatTextbookImageLabel,
+  type HierarchyTreeNode,
   type LineSnapTarget,
+  mergeSplitTableBlocks,
   mergeTextBlockWithNext,
   moveTextbookBlock,
   moveTextbookBlockToTail,
@@ -79,7 +87,11 @@ import {
   splitMarkdownIntoParagraphs,
   splitTextBlockAtOffset,
 } from '../utils/textbookLayout';
-import { detectDominantDirection } from '../utils/pathwayLayout';
+import {
+  detectDocumentDirection,
+  resolveContextualDirection,
+  type TextDirection,
+} from '../utils/pathwayLayout';
 import { createId } from '../utils/formatters';
 import {
   createUndoHistory,
@@ -90,7 +102,11 @@ import {
   stepUndo,
   type UndoHistory,
 } from '../utils/undoHistory';
-import { RichMessage } from './RichMessage';
+import {
+  getBookBoxCardClasses,
+  HierarchyGroupWrap,
+  RichMessage,
+} from './RichMessage';
 
 const BLOCK_DRAG_MIME = 'application/x-talk-block-id';
 const SPRING_LAYOUT = {
@@ -266,6 +282,16 @@ function normalizeEditableText(raw: string): string {
   return raw.replace(/\r\n/g, '\n').replace(/\u200B/g, '');
 }
 
+function readEditableElementText(
+  el: HTMLTextAreaElement | HTMLDivElement | null
+): string | null {
+  if (!el) return null;
+  if (el instanceof HTMLTextAreaElement) {
+    return normalizeEditableText(el.value);
+  }
+  return normalizeEditableText(el.textContent ?? '');
+}
+
 function dataUrlToFile(dataUrl: string, fallbackName: string): File | null {
   try {
     const commaIdx = dataUrl.indexOf(',');
@@ -381,6 +407,9 @@ function clipboardPayloadToFiles(dt: DataTransfer | null): File[] {
 }
 
 function getEditableCaretOffset(el: HTMLElement): number | undefined {
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+    return typeof el.selectionStart === 'number' ? el.selectionStart : undefined;
+  }
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return undefined;
   const range = sel.getRangeAt(0);
@@ -391,34 +420,21 @@ function getEditableCaretOffset(el: HTMLElement): number | undefined {
   return preRange.toString().length;
 }
 
-function insertPlainTextAtSelection(text: string): boolean {
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return false;
-  if (typeof document.execCommand === 'function') {
-    try {
-      if (document.execCommand('insertText', false, text)) {
-        return true;
-      }
-    } catch {
-      // Fallback to direct DOM range insertion below
-    }
-  }
-  const range = sel.getRangeAt(0);
-  range.deleteContents();
-  const node = document.createTextNode(text);
-  range.insertNode(node);
-  range.setStartAfter(node);
-  range.collapse(true);
-  sel.removeAllRanges();
-  sel.addRange(range);
-  return true;
-}
-
 function focusEditableAtPointOrEnd(
   el: HTMLElement | null,
   point?: { x: number; y: number } | null
 ) {
   if (!el) return;
+  if (el instanceof HTMLTextAreaElement) {
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    const end = el.value.length;
+    el.setSelectionRange(end, end);
+    return;
+  }
   el.focus();
   const sel = window.getSelection();
   if (!sel) return;
@@ -465,13 +481,14 @@ interface SeamlessEditableTextProps {
   value: string;
   placeholder?: string;
   ariaLabel: string;
+  dir?: TextDirection | 'auto';
   className?: string;
   onChange: (nextVal: string, meta?: { isNativeHistory?: boolean }) => void;
   onPasteFiles?: (files: File[], caretOffset?: number) => void;
   onPasteUrls?: (urls: string[], caretOffset?: number) => void;
   onBlur?: (nextVal: string, relatedTarget: EventTarget | null) => void;
   onBlurEmpty?: () => void;
-  registerRef: (el: HTMLDivElement | null) => void;
+  registerRef: (el: HTMLTextAreaElement | null) => void;
 }
 
 function SeamlessEditableText({
@@ -479,6 +496,7 @@ function SeamlessEditableText({
   value,
   placeholder = '',
   ariaLabel,
+  dir = 'auto',
   className = 'min-h-[1.6em]',
   onChange,
   onPasteFiles,
@@ -487,16 +505,26 @@ function SeamlessEditableText({
   onBlurEmpty,
   registerRef,
 }: SeamlessEditableTextProps) {
-  const innerRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLTextAreaElement | null>(null);
   const lastEmittedRef = useRef<string>(value);
-  const pendingEmittedRef = useRef<string[]>([]);
   const nativeUndoDepthRef = useRef(0);
   const nativeRedoDepthRef = useRef(0);
 
-  const syncDatasetHistory = (el: HTMLDivElement | null) => {
+  const syncDatasetHistory = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
     el.dataset.nativeUndoDepth = String(nativeUndoDepthRef.current);
     el.dataset.nativeRedoDepth = String(nativeRedoDepthRef.current);
+  };
+
+  const syncTextareaHeight = (el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    const scroller = el.closest('.doc-scroll') as HTMLElement | null;
+    const savedScrollTop = scroller ? scroller.scrollTop : null;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+    if (scroller && savedScrollTop !== null && scroller.scrollTop !== savedScrollTop) {
+      scroller.scrollTop = savedScrollTop;
+    }
   };
 
   useLayoutEffect(() => {
@@ -506,38 +534,22 @@ function SeamlessEditableText({
   }, [blockId]);
 
   useLayoutEffect(() => {
-    const el = innerRef.current;
-    if (!el) return;
-    const pendingIdx = pendingEmittedRef.current.indexOf(value);
-    if (pendingIdx !== -1) {
-      pendingEmittedRef.current.splice(0, pendingIdx + 1);
-      return;
-    }
-    pendingEmittedRef.current = [];
-    const domText = normalizeEditableText(el.textContent ?? '');
-    if (value !== domText) {
-      el.textContent = value;
-      nativeUndoDepthRef.current = 0;
-      nativeRedoDepthRef.current = 0;
-      syncDatasetHistory(el);
-      if (document.activeElement === el) {
-        const sel = window.getSelection();
-        if (sel) {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-      }
-    }
     lastEmittedRef.current = value;
+    syncTextareaHeight(innerRef.current);
   }, [blockId, value]);
 
-  const syncFromDom = (el: HTMLDivElement, inputType?: string) => {
-    if ((el.textContent ?? '') === '' && el.childNodes.length > 0) {
-      el.textContent = '';
-    }
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncTextareaHeight(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [blockId]);
+
+  const handleTextareaChange = (
+    el: HTMLTextAreaElement,
+    inputType?: string
+  ): string => {
     const isHistory = inputType === 'historyUndo' || inputType === 'historyRedo';
     if (inputType === 'historyUndo') {
       nativeUndoDepthRef.current = Math.max(0, nativeUndoDepthRef.current - 1);
@@ -552,16 +564,16 @@ function SeamlessEditableText({
       nativeRedoDepthRef.current = 0;
       syncDatasetHistory(el);
     }
-    const nextVal = normalizeEditableText(el.textContent ?? '');
+    syncTextareaHeight(el);
+    const nextVal = normalizeEditableText(el.value);
     if (nextVal !== lastEmittedRef.current) {
       lastEmittedRef.current = nextVal;
-      pendingEmittedRef.current.push(nextVal);
       onChange(nextVal, { isNativeHistory: isHistory });
     }
     return nextVal;
   };
 
-  const handleEditablePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+  const handleEditablePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const pastedFiles = clipboardPayloadToFiles(e.clipboardData);
     if (pastedFiles.length > 0) {
       e.preventDefault();
@@ -578,55 +590,89 @@ function SeamlessEditableText({
         e.stopPropagation();
         const offset = getEditableCaretOffset(e.currentTarget);
         onPasteUrls?.(pastedUrls, offset);
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      const normalized = plain.replace(/\r\n/g, '\n');
-      if (insertPlainTextAtSelection(normalized)) {
-        syncFromDom(e.currentTarget, 'insertFromPaste');
       }
     }
   };
 
-  const handleEditableKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleEditableKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.currentTarget.blur();
       return;
     }
-    if (e.key === 'Enter' && e.currentTarget.contentEditable !== 'plaintext-only') {
+
+    if (e.nativeEvent.isComposing) return;
+
+    const el = e.currentTarget;
+    const selStart = el.selectionStart ?? el.value.length;
+    const selEnd = el.selectionEnd ?? selStart;
+
+    if (e.key === 'Tab') {
       e.preventDefault();
-      if (insertPlainTextAtSelection('\n')) {
-        syncFromDom(e.currentTarget, 'insertLineBreak');
+      const next = applyHierarchyTabKey(el.value, selStart, selEnd, e.shiftKey);
+      if (next.value !== el.value) {
+        lastEmittedRef.current = next.value;
+        nativeUndoDepthRef.current += 1;
+        nativeRedoDepthRef.current = 0;
+        syncDatasetHistory(el);
+        onChange(next.value);
+        requestAnimationFrame(() => {
+          if (innerRef.current) {
+            innerRef.current.selectionStart = next.selectionStart;
+            innerRef.current.selectionEnd = next.selectionEnd;
+            syncTextareaHeight(innerRef.current);
+          }
+        });
+      }
+      return;
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const next = applyHierarchyEnterKey(el.value, selStart, selEnd);
+      if (next) {
+        e.preventDefault();
+        lastEmittedRef.current = next.value;
+        nativeUndoDepthRef.current += 1;
+        nativeRedoDepthRef.current = 0;
+        syncDatasetHistory(el);
+        onChange(next.value);
+        requestAnimationFrame(() => {
+          if (innerRef.current) {
+            innerRef.current.selectionStart = next.selectionStart;
+            innerRef.current.selectionEnd = next.selectionEnd;
+            syncTextareaHeight(innerRef.current);
+          }
+        });
       }
     }
   };
 
   return (
-    <div
+    <textarea
       ref={(el) => {
         innerRef.current = el;
         syncDatasetHistory(el);
         registerRef(el);
       }}
-      contentEditable="plaintext-only"
-      suppressContentEditableWarning
-      role="textbox"
-      aria-multiline="true"
+      rows={1}
+      value={value}
       aria-label={ariaLabel}
-      data-placeholder={placeholder}
-      dir="auto"
+      placeholder={placeholder}
+      dir={dir}
       onBlur={(e) => {
-        const syncedVal = syncFromDom(e.currentTarget);
+        const syncedVal = normalizeEditableText(e.currentTarget.value);
+        if (syncedVal !== lastEmittedRef.current) {
+          lastEmittedRef.current = syncedVal;
+          onChange(syncedVal);
+        }
         if (!syncedVal.trim()) {
           onBlurEmpty?.();
         }
         onBlur?.(syncedVal, e.relatedTarget);
       }}
-      onInput={(e) => {
+      onChange={(e) => {
         const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType || 'insertText';
-        syncFromDom(e.currentTarget, inputType);
+        handleTextareaChange(e.currentTarget, inputType);
       }}
       onPaste={handleEditablePaste}
       onKeyDown={handleEditableKeyDown}
@@ -635,7 +681,7 @@ function SeamlessEditableText({
           e.preventDefault();
         }
       }}
-      className={`bidi-plaintext whitespace-pre-wrap break-words text-[15.5px] leading-[1.82] text-slate-900 dark:text-slate-100 focus:outline-none empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400 dark:empty:before:text-slate-500 empty:before:pointer-events-none ${className}`}
+      className={`bidi-plaintext block w-full resize-none overflow-hidden bg-transparent whitespace-pre-wrap break-words text-[15.5px] leading-[1.82] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none ${className}`}
     />
   );
 }
@@ -720,8 +766,10 @@ export function TextbookTab({
   const slotFileInputRef = useRef<HTMLInputElement | null>(null);
   const textbookFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingPickerSlotIdRef = useRef<string | null>(null);
-  const editableTextRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const tailEditableRef = useRef<HTMLDivElement | null>(null);
+  const editableTextRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const tailEditableRef = useRef<HTMLTextAreaElement | null>(null);
+  const editingTextBlockIdRef = useRef<string | null>(null);
+  editingTextBlockIdRef.current = editingTextBlockId;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageSheetRef = useRef<HTMLDivElement | null>(null);
   const flowRootRef = useRef<HTMLDivElement | null>(null);
@@ -1097,12 +1145,13 @@ export function TextbookTab({
   const commitTailTextToBlocks = () => {
     if (suppressTailBlurCommitRef.current || analyzeProgress !== null) return;
     const cur = latestRef.current;
-    const domVal = tailEditableRef.current
-      ? normalizeEditableText(tailEditableRef.current.textContent ?? '')
-      : cur.tailText;
+    const domVal = readEditableElementText(tailEditableRef.current) ?? cur.tailText;
     if (!domVal.trim()) {
       if (cur.tailText !== '') {
         recordUndoCheckpoint(cur, 'immediate');
+        if (tailEditableRef.current) {
+          tailEditableRef.current.value = '';
+        }
         setTailText('');
         scheduleSave({ ...cur, tailText: '' }, false);
       }
@@ -1112,10 +1161,13 @@ export function TextbookTab({
     const flushed = flushTailTextToCommitted({ ...cur, tailText: domVal });
     const nextSnapshot = {
       ...cur,
-      committedBlocks: flushed.blocks,
+      committedBlocks: mergeSplitTableBlocks(flushed.blocks),
       tailText: flushed.tailText,
       tailBlockId: flushed.tailBlockId,
     };
+    if (tailEditableRef.current) {
+      tailEditableRef.current.value = '';
+    }
     setCommittedBlocks(nextSnapshot.committedBlocks);
     setTailText(nextSnapshot.tailText);
     setTailBlockId(nextSnapshot.tailBlockId);
@@ -1123,6 +1175,10 @@ export function TextbookTab({
   };
 
   const finishEditingTextBlock = (blockId: string, overrideText?: string) => {
+    if (editingTextBlockIdRef.current !== blockId) {
+      return;
+    }
+    editingTextBlockIdRef.current = null;
     const cur = latestRef.current;
     const idx = cur.committedBlocks.findIndex((b) => b.id === blockId && b.type === 'text');
     if (idx === -1) {
@@ -1133,12 +1189,14 @@ export function TextbookTab({
     const domEl = editableTextRefs.current[blockId];
     const rawContent =
       overrideText ??
-      (domEl ? normalizeEditableText(domEl.textContent ?? '') : cur.committedBlocks[idx].content ?? '');
+      readEditableElementText(domEl) ??
+      cur.committedBlocks[idx].content ??
+      '';
 
     const targetBlock = cur.committedBlocks[idx];
     const prevRaw = targetBlock.content ?? '';
     const paragraphs = splitMarkdownIntoParagraphs(rawContent);
-    const nextBlocks = [...cur.committedBlocks];
+    let nextBlocks = [...cur.committedBlocks];
 
     if (paragraphs.length === 0) {
       nextBlocks.splice(idx, 1);
@@ -1149,6 +1207,10 @@ export function TextbookTab({
         content: p,
       }));
       nextBlocks.splice(idx, 1, ...replacement);
+    }
+
+    if (rawContent.includes('|') || prevRaw.includes('|')) {
+      nextBlocks = mergeSplitTableBlocks(nextBlocks);
     }
 
     const unchanged =
@@ -1685,19 +1747,115 @@ export function TextbookTab({
       }
     }
 
+    const runAiTextbookFormatFix = async (
+      blocksToFix: TextbookConvertedBlock[],
+      anchorIdx: number,
+      beforeBlocksForContext: TextbookConvertedBlock[]
+    ): Promise<{ fixedBlocks: TextbookConvertedBlock[]; errorMessage?: string }> => {
+      const { markdown: packageMarkdown, figureMap } =
+        serializeTextbookPackageForFormatFix(blocksToFix);
+      let fixedMarkdown = '';
+      let formatErrorMessage: string | undefined;
+
+      if (packageMarkdown.trim()) {
+        const chunks = chunkMarkdownForFormatFix(packageMarkdown, 18000);
+        const fixedParts: string[] = [];
+        let prevChunkContext = extractTextbookContextHint(beforeBlocksForContext);
+        for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+          setAnalyzeProgress({
+            kind: 'images',
+            anchorIndex: anchorIdx,
+            current: cIdx + 1,
+            total: Math.max(1, chunks.length),
+            stageLabel:
+              chunks.length > 1
+                ? `fixing the format ${cIdx + 1}/${chunks.length}`
+                : 'fixing the format',
+          });
+          try {
+            const fixedRes = await talkApi.fixTextbookFormat({
+              markdown: chunks[cIdx],
+              precedingContext: prevChunkContext || undefined,
+              model: geminiModelRef.current,
+            });
+            const part = (fixedRes.markdown || chunks[cIdx]).trim();
+            fixedParts.push(part);
+            prevChunkContext = part.slice(-1000);
+          } catch (err) {
+            formatErrorMessage =
+              formatErrorMessage ||
+              (err instanceof Error ? err.message : 'AI formatting could not complete.');
+            fixedParts.push(chunks[cIdx]);
+            prevChunkContext = chunks[cIdx].slice(-1000);
+          }
+        }
+        if (!formatErrorMessage || fixedParts.length > 0) {
+          fixedMarkdown = fixedParts.join('\n\n').trim();
+        }
+      }
+
+      return {
+        fixedBlocks: restoreTextbookPackageFromFormatFix(
+          fixedMarkdown,
+          blocksToFix,
+          figureMap,
+          () => createId('tbb')
+        ),
+        errorMessage: formatErrorMessage,
+      };
+    };
+
     if (insertedDocBlocks.length > 0) {
-      const normalizedDocBlocks = normalizeTextbookHeadingHierarchy(
-        normalizeBlocksToParagraphs(insertedDocBlocks, () => createId('tbb'), true)
-      );
-      initialBeforeBlocks = [...initialBeforeBlocks, ...normalizedDocBlocks];
-      runningBlocks = dedupeAdjacentFigureCaptions([
-        ...initialBeforeBlocks,
-        ...initialAfterBlocks,
-      ]);
+      let processedDocBlocks: TextbookConvertedBlock[];
+      try {
+        setAnalyzeProgress({
+          kind: 'images',
+          anchorIndex: insertCursor,
+          current: 1,
+          total: 1,
+          stageLabel: 'fixing the format',
+        });
+        const { fixedBlocks, errorMessage } = await runAiTextbookFormatFix(
+          insertedDocBlocks,
+          insertCursor,
+          initialBeforeBlocks
+        );
+        processedDocBlocks = fixedBlocks;
+        if (errorMessage) {
+          failedMessages.push(`Imported text with original layout (${errorMessage})`);
+        }
+      } finally {
+        if (!hasVisualFiles) {
+          setAnalyzeProgress(null);
+        }
+      }
+
+      const prevContentById = new Map(runningBlocks.map((b) => [b.id, b.content]));
+      if (initialAfterBlocks.length === 0) {
+        runningBlocks = dedupeAdjacentFigureCaptions(
+          normalizeTextbookHeadingHierarchy(
+            normalizeBlocksToParagraphs(
+              mergeContinuousTextbookBlocks([...initialBeforeBlocks, ...processedDocBlocks]),
+              () => createId('tbb'),
+              true
+            )
+          )
+        );
+        initialBeforeBlocks = runningBlocks;
+      } else {
+        initialBeforeBlocks = [...initialBeforeBlocks, ...processedDocBlocks];
+        runningBlocks = dedupeAdjacentFigureCaptions([
+          ...initialBeforeBlocks,
+          ...initialAfterBlocks,
+        ]);
+      }
       insertCursor = initialBeforeBlocks.length;
 
       if (!hasVisualFiles) {
-        markBlocksAsMaterializing(normalizedDocBlocks.map((b) => b.id));
+        const materializedIds = runningBlocks
+          .filter((b) => !prevContentById.has(b.id) || prevContentById.get(b.id) !== b.content)
+          .map((b) => b.id);
+        markBlocksAsMaterializing(materializedIds);
         const nextSnapshot = {
           committedBlocks: runningBlocks,
           tailText: nextTailText,
@@ -1977,43 +2135,10 @@ export function TextbookTab({
 
       // Phase 3 (Final Step): Holistically reprocess the whole uploaded package format
       if (rawPackageBlocks.length > 0) {
-        setAnalyzeProgress({
-          kind: 'images',
-          anchorIndex: insertCursor,
-          current: totalItems,
-          total: totalItems,
-          stageLabel: 'fixing the format',
-        });
-
-        const { markdown: packageMarkdown, figureMap } =
-          serializeTextbookPackageForFormatFix(rawPackageBlocks);
-        let fixedMarkdown = '';
-        if (packageMarkdown.trim()) {
-          try {
-            const chunks = chunkMarkdownForFormatFix(packageMarkdown, 42000);
-            const fixedParts: string[] = [];
-            let prevChunkContext = extractTextbookContextHint(initialBeforeBlocks);
-            for (const chunk of chunks) {
-              const fixedRes = await talkApi.fixTextbookFormat({
-                markdown: chunk,
-                precedingContext: prevChunkContext || undefined,
-                model: geminiModelRef.current,
-              });
-              const part = (fixedRes.markdown || chunk).trim();
-              fixedParts.push(part);
-              prevChunkContext = part.slice(-1000);
-            }
-            fixedMarkdown = fixedParts.join('\n\n').trim();
-          } catch {
-            fixedMarkdown = '';
-          }
-        }
-
-        const fixedPackageBlocks = restoreTextbookPackageFromFormatFix(
-          fixedMarkdown,
+        const { fixedBlocks: fixedPackageBlocks } = await runAiTextbookFormatFix(
           rawPackageBlocks,
-          figureMap,
-          () => createId('tbb')
+          insertCursor,
+          initialBeforeBlocks
         );
 
         const prevContentById = new Map(runningBlocks.map((b) => [b.id, b.content]));
@@ -2774,7 +2899,7 @@ export function TextbookTab({
             }
           }
         }
-      } else if (active && active.tagName === 'INPUT') {
+      } else if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
         if (historyRef.current.past.length === 0 && undoPressed) return;
         if (historyRef.current.future.length === 0 && redoPressed) return;
         const depth = Number(active.dataset.nativeUndoDepth || '0');
@@ -2857,6 +2982,22 @@ export function TextbookTab({
   const visibleBlocks = activeFigureDrag
     ? activeFigureDrag.baseBlocks
     : committedBlocks;
+
+  const documentDir = useMemo<TextDirection>(() => {
+    const sample = [
+      ...visibleBlocks.map((b) => (b.type === 'text' ? b.content || '' : b.caption || '')),
+      tailText || '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    if (!sample.trim()) return 'ltr';
+    return detectDocumentDirection(sample);
+  }, [visibleBlocks, tailText]);
+
+  const blockHierarchyScopes = useMemo(
+    () => computeTextbookBlockHierarchy(visibleBlocks),
+    [visibleBlocks]
+  );
 
   const activeDragTarget: LineSnapTarget | null =
     activeFigureDrag && activeFigureDrag.lineTargets
@@ -2956,27 +3097,41 @@ export function TextbookTab({
         items: Array<{ block: TextbookConvertedBlock; index: number }>;
       };
 
-  const flowSegments: FlowRenderSegment[] = [];
-  for (let i = 0; i < visibleBlocks.length; i++) {
-    const blk = visibleBlocks[i];
-    if (blk.boxId) {
-      const groupId = blk.boxId;
-      const items: Array<{ block: TextbookConvertedBlock; index: number }> = [];
-      while (i < visibleBlocks.length && visibleBlocks[i].boxId === groupId) {
-        items.push({ block: visibleBlocks[i], index: i });
-        i++;
+  const flowSegments = useMemo<FlowRenderSegment[]>(() => {
+    const segs: FlowRenderSegment[] = [];
+    for (let i = 0; i < visibleBlocks.length; i++) {
+      const blk = visibleBlocks[i];
+      if (blk.boxId) {
+        const groupId = blk.boxId;
+        const items: Array<{ block: TextbookConvertedBlock; index: number }> = [];
+        while (i < visibleBlocks.length && visibleBlocks[i].boxId === groupId) {
+          items.push({ block: visibleBlocks[i], index: i });
+          i++;
+        }
+        i--;
+        segs.push({ kind: 'box', boxId: groupId, items });
+      } else {
+        segs.push({ kind: 'single', block: blk, index: i });
       }
-      i--;
-      flowSegments.push({ kind: 'box', boxId: groupId, items });
-    } else {
-      flowSegments.push({ kind: 'single', block: blk, index: i });
     }
-  }
+    return segs;
+  }, [visibleBlocks]);
+
+  const hierarchyTree = useMemo(
+    () =>
+      buildHierarchyTree(flowSegments, (seg) =>
+        seg.kind === 'single' && seg.block.type === 'text'
+          ? classifyTextBlockHeadingMeta(seg.block.content || '')
+          : null
+      ),
+    [flowSegments]
+  );
 
   const renderVisibleBlock = (
     block: TextbookConvertedBlock,
     idx: number,
-    insideBox: boolean
+    insideBox: boolean,
+    hasTreeChildren = false
   ) => {
     const isFirst = idx === 0;
     const isLast = idx === visibleBlocks.length - 1;
@@ -3002,7 +3157,13 @@ export function TextbookTab({
       const canSplit =
         contentText.includes('\n\n') || contentText.trim().length > 16;
 
-      const blockBoxSpacingClass = insideBox ? 'pt-0.5 pb-0.5 mb-0' : 'pt-1 pb-1 mb-3';
+      const blockBoxSpacingClass = insideBox
+        ? 'pt-0.5 pb-0.5 mb-0'
+        : hasTreeChildren
+          ? 'pt-1 pb-0 mb-0'
+          : 'pt-1 pb-1 mb-3';
+
+      const blockScope = blockHierarchyScopes[idx];
 
       if (activeFigureDrag) {
         const renderDragTextContent = (text: string) => (
@@ -3011,6 +3172,10 @@ export function TextbookTab({
             variant="assistant"
             bookPage
             insideBookBox={insideBox}
+            suppressScopeRails={insideBox}
+            inQuizSection={blockScope?.isQuizSection ?? false}
+            hasTreeChildren={!insideBox && hasTreeChildren}
+            baseDir={documentDir}
           />
         );
 
@@ -3120,6 +3285,9 @@ export function TextbookTab({
                 value={contentText}
                 ariaLabel={`Edit paragraph ${idx + 1}`}
                 placeholder="Write text for this paragraph…"
+                dir={resolveContextualDirection(contentText, documentDir, {
+                  anchorShortLabelsToDocDir: true,
+                })}
                 onChange={(nextVal, meta) => handleUpdateCommittedText(block.id, nextVal, meta)}
                 onPasteFiles={(files, offset) => {
                   void processDroppedFiles(files, { blockId: block.id, offset });
@@ -3147,6 +3315,10 @@ export function TextbookTab({
                 variant="assistant"
                 bookPage
                 insideBookBox={insideBox}
+                suppressScopeRails={insideBox}
+                inQuizSection={blockScope?.isQuizSection ?? false}
+                hasTreeChildren={!insideBox && hasTreeChildren}
+                baseDir={documentDir}
               />
             )}
             <div
@@ -3753,25 +3925,71 @@ export function TextbookTab({
           ) : null}
 
           <div ref={flowRootRef} className="flow-root">
-              {flowSegments.map((seg) => {
-                if (seg.kind === 'single') {
-                  return renderVisibleBlock(seg.block, seg.index, false);
-                }
-                const boxSample = seg.items
-                  .map((item) => item.block.content || item.block.caption || '')
-                  .join(' ');
-                const boxDir = detectDominantDirection(boxSample, 'ltr');
-                return (
-                  <div
-                    key={`box_${seg.boxId}`}
-                    dir={boxDir}
-                    data-book-box-id={seg.boxId}
-                    className="rich-block-enter my-3 rounded-xl border border-slate-200/90 dark:border-slate-700/80 border-s-[3.5px] border-s-sky-500 dark:border-s-sky-400 bg-slate-50/85 dark:bg-slate-800/45 px-4 py-3 space-y-2 text-[14.5px] leading-[1.75] text-slate-800 dark:text-slate-200"
-                  >
-                    {seg.items.map((item) => renderVisibleBlock(item.block, item.index, true))}
-                  </div>
-                );
-              })}
+              {(() => {
+                const renderHierarchyNode = (
+                  node: HierarchyTreeNode<FlowRenderSegment>
+                ) => {
+                  if (node.kind === 'leaf') {
+                    const seg = node.item;
+                    if (seg.kind === 'single') {
+                      return renderVisibleBlock(seg.block, seg.index, false, false);
+                    }
+                    const boxSample = seg.items
+                      .map((item) => item.block.content || item.block.caption || '')
+                      .join(' ');
+                    const boxDir = resolveContextualDirection(boxSample, documentDir, {
+                      anchorShortLabelsToDocDir: true,
+                    });
+                    const resolvedBoxVariant = classifyBoxGroupVariant(
+                      seg.items.map((item) => item.block.content || ''),
+                      seg.items.find((item) => item.block.boxVariant)?.block.boxVariant
+                    );
+                    return (
+                      <div
+                        key={`boxwrap_${seg.boxId}`}
+                        dir={boxDir}
+                        data-book-box-id={seg.boxId}
+                        data-box-variant={resolvedBoxVariant}
+                        className={`rich-block-enter my-3 rounded-xl border ${getBookBoxCardClasses(
+                          resolvedBoxVariant
+                        )} px-4 py-3 space-y-2 text-[14.5px] leading-[1.75]`}
+                      >
+                        {seg.items.map((item) =>
+                          renderVisibleBlock(item.block, item.index, true, false)
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const headingSeg = node.headingItem;
+                  if (headingSeg.kind !== 'single') return null;
+                  const groupHasChildren = node.children.length > 0;
+                  return (
+                    <div
+                      key={`group_${headingSeg.block.id}`}
+                      className="flow-root"
+                    >
+                      {renderVisibleBlock(
+                        headingSeg.block,
+                        headingSeg.index,
+                        false,
+                        groupHasChildren
+                      )}
+                      {groupHasChildren ? (
+                        <HierarchyGroupWrap
+                          level={node.level}
+                          headingVariant={node.headingVariant}
+                          dir={documentDir}
+                        >
+                          {node.children.map(renderHierarchyNode)}
+                        </HierarchyGroupWrap>
+                      ) : null}
+                    </div>
+                  );
+                };
+
+                return hierarchyTree.map(renderHierarchyNode);
+              })()}
 
                 {activeDragTarget && activeDragTarget.blockIndex >= visibleBlocks.length
                   ? renderExactDragPlaceholder()

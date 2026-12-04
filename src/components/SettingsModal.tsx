@@ -78,7 +78,7 @@ export function SettingsModal({
 
   if (!isOpen) return null;
 
-  const activeModelSummary = `${draftGeminiModel} (chat & memory) + gemini-3.5-flash-lite (mic STT)`;
+  const activeModelSummary = `${draftGeminiModel} (chat & memory) + gemini-3.5-transcribe (mic STT)`;
   const showXhighNotice =
     currentThinkingLevel === 'xhigh' && draftGeminiModel !== 'gemini-4-hydrogen';
 

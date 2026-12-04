@@ -39,8 +39,116 @@ function countScriptChars(text: string): { rtlCount: number; ltrCount: number } 
 
 function stripNonProseForDirection(text: string): string {
   return text
-    .replace(/\$\$[\s\S]*?\$\$|\$(?!\s)(?:[^$\n]|\\\$)+?(?<!\s)\$|\\\([\s\S]*?\\\)/g, ' ')
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, ' ')
+    .replace(/\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\$(?!\s)(?:[^$\n]|\\\$)+?(?<!\s)\$|\\\([\s\S]*?\\\)/g, ' ')
+    .replace(/\[\[[^\]]*\]\]|\[![A-Za-z]+\]/g, ' ')
     .replace(/`[^`\n]+`/g, ' ');
+}
+
+function getFirstStrongDirection(text: string): TextDirection | null {
+  const stripped = text.replace(/^(?:\s|>|#{1,6}\s|[0-9۰-۹٠-٩]+[.)]\s|[-*•+]\s|\*|_|~|`)+/gm, '');
+  for (const ch of stripped) {
+    if (RTL_CHAR_RE.test(ch)) return 'rtl';
+    if (LTR_CHAR_RE.test(ch)) return 'ltr';
+  }
+  return null;
+}
+
+function countWordsByScript(text: string): { rtlWords: number; ltrWords: number } {
+  const rtlMatches = text.match(/[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]+/g);
+  const ltrMatches = text.match(/[A-Za-z]{2,}/g);
+  return {
+    rtlWords: rtlMatches ? rtlMatches.length : 0,
+    ltrWords: ltrMatches ? ltrMatches.length : 0,
+  };
+}
+
+/**
+ * Determines the overall majority script direction across a full document or message,
+ * ignoring code fences, formulas, and structural markers.
+ */
+export function detectDocumentDirection(text: string): TextDirection {
+  const cleaned = stripNonProseForDirection(text || '');
+  let counts = countScriptChars(cleaned);
+  if (counts.rtlCount === 0 && counts.ltrCount === 0) {
+    counts = countScriptChars(text || '');
+  }
+  if (counts.rtlCount === 0 && counts.ltrCount === 0) {
+    return 'ltr';
+  }
+  return counts.rtlCount >= counts.ltrCount ? 'rtl' : 'ltr';
+}
+
+/**
+ * Resolves block/heading/list direction inside a document context so bilingual titles
+ * (e.g. "1. رساناها (Conductors):" in a Persian textbook or "2. Insulators (نارساناها):"
+ * in an English textbook) remain consistently aligned with the document's primary rail.
+ */
+export function resolveContextualDirection(
+  text: string,
+  documentDir?: TextDirection,
+  options?: { anchorShortLabelsToDocDir?: boolean }
+): TextDirection {
+  const raw = text || '';
+  const cleaned = stripNonProseForDirection(raw);
+  const sample = cleaned.trim() ? cleaned : raw;
+  let counts = countScriptChars(sample);
+  if (counts.rtlCount === 0 && counts.ltrCount === 0 && sample !== raw) {
+    counts = countScriptChars(raw);
+  }
+  if (counts.rtlCount === 0 && counts.ltrCount === 0) {
+    return documentDir ?? 'ltr';
+  }
+
+  if (!documentDir) {
+    return detectDominantDirection(raw, 'ltr');
+  }
+
+  const firstStrong = getFirstStrongDirection(sample) ?? getFirstStrongDirection(raw);
+  const { rtlWords, ltrWords } = countWordsByScript(sample);
+  const trimmed = sample.trim();
+
+  if (documentDir === 'rtl') {
+    if (counts.rtlCount > 0) {
+      if (
+        firstStrong === 'ltr' &&
+        ltrWords >= 4 &&
+        counts.ltrCount > counts.rtlCount * 2
+      ) {
+        return 'ltr';
+      }
+      return 'rtl';
+    }
+    if (
+      options?.anchorShortLabelsToDocDir &&
+      ltrWords <= 2 &&
+      !/[.!?]$/.test(trimmed) &&
+      !/(?:->|=>|-->|==>)/.test(trimmed)
+    ) {
+      return 'rtl';
+    }
+    return 'ltr';
+  }
+
+  // documentDir === 'ltr'
+  if (counts.ltrCount > 0) {
+    if (
+      firstStrong === 'rtl' &&
+      rtlWords >= 4 &&
+      counts.rtlCount > counts.ltrCount * 2
+    ) {
+      return 'rtl';
+    }
+    return 'ltr';
+  }
+  if (
+    options?.anchorShortLabelsToDocDir &&
+    rtlWords <= 2 &&
+    !/[.!?؟]$/.test(trimmed)
+  ) {
+    return 'ltr';
+  }
+  return 'rtl';
 }
 
 /**

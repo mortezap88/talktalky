@@ -1,18 +1,28 @@
+import {
+  buildOpusHead,
+  muxOpusPacketsToWebm,
+  type OpusPacketInput,
+} from './webmMuxer';
+
 export const TARGET_SAMPLE_RATE = 16000;
+export const OPUS_TARGET_BITRATE = 24000;
 
 export interface VoiceChunkerOptions {
   sampleRate: number;
-  /** RMS volume threshold above which speech is detected (default ~0.015). */
+  /** RMS volume threshold above which speech is detected (default ~0.006). */
   speechThreshold?: number;
   /** Consecutive silence duration (ms) required to cut a completed speech patch (default 300ms). */
   silenceCutMs?: number;
-  /** Minimum speech patch duration (ms) before silence triggers a cut (default 5000ms). */
+  /** Minimum speech patch duration (ms) before silence triggers a cut (default 30000ms). */
   minPatchMs?: number;
-  /** Maximum patch duration (ms) before looking for a micro-pause to cut (default 10000ms). */
+  /** Maximum patch duration (ms) before looking for a micro-pause to cut (default 45000ms). */
   maxPatchMs?: number;
   /** Pre-roll audio kept before speech begins so first syllables are never clipped (default 250ms). */
   preRollMs?: number;
-  onChunk: (wavBlob: Blob, durationMs: number) => void;
+  /** Called with an encoded WAV Blob when a patch finishes (optional if `onPcmChunk` is provided). */
+  onChunk?: (wavBlob: Blob, durationMs: number) => void;
+  /** Called with the 16kHz mono Float32Array PCM samples when a patch finishes (for async Opus/WebM compression). */
+  onPcmChunk?: (samples: Float32Array, durationMs: number, sampleRate: number) => void;
 }
 
 export function computeRms(samples: Float32Array): number {
@@ -63,6 +73,31 @@ export function downsampleMonoPcm(
 }
 
 /**
+ * Linearly resamples mono Float32 PCM from `inputRate` up to `targetRate` (e.g. 16kHz -> 48kHz).
+ */
+export function upsampleMonoPcm(
+  samples: Float32Array,
+  inputRate: number,
+  targetRate: number
+): Float32Array {
+  if (inputRate >= targetRate || samples.length === 0) {
+    return samples;
+  }
+  const ratio = inputRate / targetRate;
+  const outLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = samples[idx];
+    const s1 = idx + 1 < samples.length ? samples[idx + 1] : s0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+/**
  * Encodes mono Float32 PCM samples (-1..1) into a valid 16-bit PCM RIFF/WAV Blob.
  */
 export function encodeMonoWav(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE): Blob {
@@ -100,8 +135,172 @@ export function encodeMonoWav(samples: Float32Array, sampleRate = TARGET_SAMPLE_
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
+let cachedOpusEncoderRate: number | null | undefined;
+
+async function resolveOpusEncoderSampleRate(preferredRate: number): Promise<number | null> {
+  if (cachedOpusEncoderRate !== undefined) return cachedOpusEncoderRate;
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    cachedOpusEncoderRate = null;
+    return null;
+  }
+
+  const candidateRates = preferredRate === 48000 ? [48000] : [preferredRate, 48000];
+  for (const rate of candidateRates) {
+    try {
+      const support = await AudioEncoder.isConfigSupported({
+        codec: 'opus',
+        sampleRate: rate,
+        numberOfChannels: 1,
+        bitrate: OPUS_TARGET_BITRATE,
+      });
+      if (support.supported) {
+        cachedOpusEncoderRate = rate;
+        return rate;
+      }
+    } catch {
+      // try next sample rate
+    }
+  }
+  cachedOpusEncoderRate = null;
+  return null;
+}
+
 /**
- * Buffers continuous 16kHz PCM audio frames and cuts self-contained WAV patches
+ * Compresses mono Float32 PCM into a self-contained Opus/WebM Blob (~24 kbps, ~10x smaller than WAV)
+ * via WebCodecs `AudioEncoder`. Falls back seamlessly to `encodeMonoWav` if unsupported.
+ */
+export async function encodeCompressedAudio(
+  samples: Float32Array,
+  sampleRate = TARGET_SAMPLE_RATE
+): Promise<Blob> {
+  if (samples.length === 0) {
+    return encodeMonoWav(samples, sampleRate);
+  }
+
+  const encoderRate = await resolveOpusEncoderSampleRate(sampleRate);
+  if (!encoderRate) {
+    return encodeMonoWav(samples, sampleRate);
+  }
+
+  try {
+    const pcm =
+      encoderRate === sampleRate ? samples : upsampleMonoPcm(samples, sampleRate, encoderRate);
+
+    const packets: OpusPacketInput[] = [];
+    let opusHead: Uint8Array | undefined;
+    let encoderError: unknown = null;
+
+    const encoder = new AudioEncoder({
+      output: (chunk, metadata) => {
+        const packetBytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(packetBytes);
+        packets.push({
+          data: packetBytes,
+          timestampUs: chunk.timestamp,
+          durationUs: chunk.duration ?? undefined,
+        });
+        if (!opusHead && metadata?.decoderConfig?.description) {
+          const desc = metadata.decoderConfig.description;
+          const descBytes =
+            desc instanceof ArrayBuffer
+              ? new Uint8Array(desc)
+              : ArrayBuffer.isView(desc)
+                ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+                : null;
+          if (
+            descBytes &&
+            descBytes.length >= 19 &&
+            descBytes[0] === 0x4f &&
+            descBytes[1] === 0x70 &&
+            descBytes[2] === 0x75 &&
+            descBytes[3] === 0x73 &&
+            descBytes[4] === 0x48 &&
+            descBytes[5] === 0x65 &&
+            descBytes[6] === 0x61 &&
+            descBytes[7] === 0x64
+          ) {
+            opusHead = new Uint8Array(descBytes);
+          }
+        }
+      },
+      error: (err) => {
+        encoderError = err;
+      },
+    });
+
+    encoder.configure({
+      codec: 'opus',
+      sampleRate: encoderRate,
+      numberOfChannels: 1,
+      bitrate: OPUS_TARGET_BITRATE,
+    });
+
+    const frameChunkSize = Math.round(encoderRate * 0.1); // 100ms per AudioData frame
+    for (let offset = 0; offset < pcm.length; offset += frameChunkSize) {
+      const end = Math.min(pcm.length, offset + frameChunkSize);
+      const slice = pcm.subarray(offset, end);
+      const planarCopy = new Float32Array(slice.length);
+      planarCopy.set(slice);
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate: encoderRate,
+        numberOfChannels: 1,
+        numberOfFrames: planarCopy.length,
+        timestamp: Math.round((offset / encoderRate) * 1_000_000),
+        data: planarCopy,
+      });
+      encoder.encode(audioData);
+      audioData.close();
+    }
+
+    let flushTimeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        encoder.flush(),
+        new Promise<never>((_resolve, reject) => {
+          flushTimeoutId = setTimeout(
+            () => reject(new Error('AudioEncoder flush timeout')),
+            1500
+          );
+        }),
+      ]);
+    } finally {
+      if (flushTimeoutId !== undefined) clearTimeout(flushTimeoutId);
+      try {
+        if (encoder.state !== 'closed') encoder.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+
+    if (encoderError || packets.length === 0) {
+      return encodeMonoWav(samples, sampleRate);
+    }
+
+    const webmBytes = muxOpusPacketsToWebm({
+      packets,
+      inputSampleRate: encoderRate,
+      channels: 1,
+      opusHead: opusHead ?? buildOpusHead(encoderRate, 1, 312),
+    });
+
+    return new Blob([webmBytes.buffer as ArrayBuffer], { type: 'audio/webm' });
+  } catch {
+    return encodeMonoWav(samples, sampleRate);
+  }
+}
+
+function computePeakAbs(samples: Float32Array): number {
+  let max = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = samples[i] < 0 ? -samples[i] : samples[i];
+    if (a > max) max = a;
+  }
+  return max;
+}
+
+/**
+ * Buffers continuous 16kHz PCM audio frames and cuts self-contained patches
  * whenever a ~0.3s silence threshold follows active speech (or when maxPatchMs is reached),
  * with zero audio lost between patches.
  */
@@ -112,24 +311,32 @@ export class SilenceAudioChunker {
   private readonly minPatchMs: number;
   private readonly maxPatchMs: number;
   private readonly maxPreRollSamples: number;
-  private readonly onChunk: (wavBlob: Blob, durationMs: number) => void;
+  private readonly onChunk?: (wavBlob: Blob, durationMs: number) => void;
+  private readonly onPcmChunk?: (
+    samples: Float32Array,
+    durationMs: number,
+    sampleRate: number
+  ) => void;
 
   private frames: Float32Array[] = [];
   private totalSamples = 0;
   private hasSpoken = false;
   private speechSamples = 0;
   private silenceMs = 0;
-  private noiseFloor = 0.003;
+  private noiseFloor = 0.0015;
+  private maxPeakInPatch = 0;
+  private maxRmsInPatch = 0;
 
   constructor(options: VoiceChunkerOptions) {
     this.inputSampleRate = options.sampleRate;
-    this.speechThreshold = options.speechThreshold ?? 0.006;
+    this.speechThreshold = options.speechThreshold ?? 0.0022;
     this.silenceCutMs = options.silenceCutMs ?? 300;
-    this.minPatchMs = options.minPatchMs ?? 5000;
-    this.maxPatchMs = options.maxPatchMs ?? 10000;
-    const preRollMs = options.preRollMs ?? 250;
+    this.minPatchMs = options.minPatchMs ?? 30000;
+    this.maxPatchMs = options.maxPatchMs ?? 45000;
+    const preRollMs = options.preRollMs ?? 3000;
     this.maxPreRollSamples = Math.round((preRollMs / 1000) * TARGET_SAMPLE_RATE);
     this.onChunk = options.onChunk;
+    this.onPcmChunk = options.onPcmChunk;
   }
 
   push(rawInputSamples: Float32Array): void {
@@ -139,13 +346,19 @@ export class SilenceAudioChunker {
     const frameCopy = new Float32Array(pcm);
     const frameMs = (frameCopy.length / TARGET_SAMPLE_RATE) * 1000;
     const rms = computeRms(frameCopy);
+    const peak = computePeakAbs(frameCopy);
+    if (peak > this.maxPeakInPatch) this.maxPeakInPatch = peak;
+    if (rms > this.maxRmsInPatch) this.maxRmsInPatch = rms;
 
-    // Slowly track ambient noise floor when audio is quiet (capped so threshold stays sensitive)
-    const dynamicThreshold = Math.max(this.speechThreshold, this.noiseFloor * 2.4);
-    const isSpeechFrame = rms >= dynamicThreshold;
+    // Track ambient noise floor gently with a tight ceiling so quiet mics & soft voices still trigger cleanly
+    const dynamicThreshold = Math.max(
+      this.speechThreshold,
+      Math.min(0.0055, this.noiseFloor * 1.6)
+    );
+    const isSpeechFrame = rms >= dynamicThreshold || peak >= dynamicThreshold * 2.4;
 
     if (!isSpeechFrame) {
-      this.noiseFloor = Math.min(0.012, this.noiseFloor * 0.94 + rms * 0.06);
+      this.noiseFloor = Math.min(0.003, this.noiseFloor * 0.94 + rms * 0.06);
     }
 
     this.frames.push(frameCopy);
@@ -158,8 +371,11 @@ export class SilenceAudioChunker {
     } else if (this.hasSpoken) {
       this.silenceMs += frameMs;
     } else {
-      // Trim leading silence to keep only a short pre-roll before first speech
-      while (this.frames.length > 1 && this.totalSamples - this.frames[0].length >= this.maxPreRollSamples) {
+      // Trim leading silence while keeping generous pre-roll before first speech
+      while (
+        this.frames.length > 1 &&
+        this.totalSamples - this.frames[0].length >= this.maxPreRollSamples
+      ) {
         const removed = this.frames.shift()!;
         this.totalSamples -= removed.length;
       }
@@ -169,11 +385,11 @@ export class SilenceAudioChunker {
     const patchDurationMs = (this.totalSamples / TARGET_SAMPLE_RATE) * 1000;
     const speechDurationMs = (this.speechSamples / TARGET_SAMPLE_RATE) * 1000;
 
-    // 1. Primary rule: wait until at least minPatchMs (5s), then cut once silence hits >= 0.3s
+    // 1. Primary rule: wait until at least minPatchMs (30s), then cut once silence hits >= 0.3s
     //    (any continued speech resets silenceMs to 0, naturally extending until a pause)
     if (
       this.hasSpoken &&
-      speechDurationMs >= 160 &&
+      speechDurationMs >= 120 &&
       patchDurationMs >= this.minPatchMs &&
       this.silenceMs >= this.silenceCutMs
     ) {
@@ -193,7 +409,13 @@ export class SilenceAudioChunker {
 
   flush(): void {
     const speechDurationMs = (this.speechSamples / TARGET_SAMPLE_RATE) * 1000;
-    if (this.hasSpoken && speechDurationMs >= 120 && this.totalSamples > 0) {
+    const hasAudibleSignal =
+      this.totalSamples >= 1600 &&
+      (this.maxPeakInPatch >= 0.0035 || this.maxRmsInPatch >= 0.002);
+    if (
+      this.totalSamples > 0 &&
+      ((this.hasSpoken && speechDurationMs >= 60) || hasAudibleSignal)
+    ) {
       this.emitCurrentPatch();
     } else {
       this.resetPatch();
@@ -212,9 +434,14 @@ export class SilenceAudioChunker {
       offset += frame.length;
     }
     const durationMs = (this.totalSamples / TARGET_SAMPLE_RATE) * 1000;
-    const wavBlob = encodeMonoWav(merged, TARGET_SAMPLE_RATE);
     this.resetPatch();
-    this.onChunk(wavBlob, durationMs);
+    if (this.onPcmChunk) {
+      this.onPcmChunk(merged, durationMs, TARGET_SAMPLE_RATE);
+    }
+    if (this.onChunk) {
+      const wavBlob = encodeMonoWav(merged, TARGET_SAMPLE_RATE);
+      this.onChunk(wavBlob, durationMs);
+    }
   }
 
   private resetPatch(): void {
@@ -223,5 +450,7 @@ export class SilenceAudioChunker {
     this.hasSpoken = false;
     this.speechSamples = 0;
     this.silenceMs = 0;
+    this.maxPeakInPatch = 0;
+    this.maxRmsInPatch = 0;
   }
 }

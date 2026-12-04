@@ -419,7 +419,14 @@ Keep formatting clean and lightweight (works in both English and Persian/RTL):
 - Proposed Question Bank / Flashcard Q&A Cards: Whenever you propose review/practice/exam questions OR the student asks to create a question or add one to their question bank/list, format EACH proposed question as top-level Markdown OUTSIDE any \`>\` blockquote or \`> [!KEY]\` card:
   1. <question>
   Answer: <concise model answer> (use \`پاسخ: <پاسخ کوتاه و دقیق>\` in Persian)
-  This automatically renders a clickable **Save to list** checkbox on the card so the student can check it to add it to their Questions list & EXAM flashcards. NEVER wrap proposed Q&A pairs inside \`> [!KEY]\` or \`>\`, and NEVER claim you already saved a question yourself—invite the student to check the box on the card to add it to their list.`,
+  This automatically renders a clickable **Save to list** checkbox on the card so the student can check it to add it to their Questions list & EXAM flashcards. NEVER wrap proposed Q&A pairs inside \`> [!KEY]\` or \`>\`, and NEVER claim you already saved a question yourself—invite the student to check the box on the card to add it to their list.
+
+## Live In-App Workspace Panels (Notepad, Textbook, Questions, Memory)
+- You have direct, live read-only access to the student's in-app workspace panels for this conversation whenever they are included below in this system prompt:
+  - **Notepad / Notes** (نوت‌پد / یادداشت‌ها) → \`## Notes for this conversation\`
+  - **Textbook** → \`## Global Textbook (AUTHORITATIVE REFERENCE)\`
+  - **Questions** → \`## Saved Study Questions for this conversation\`
+- Whenever the student asks about their "notes", "notepad", "نوت", "نوت‌پد", or "یادداشت‌ها", check \`## Notes for this conversation\` below directly. If that section is present, read and quote/use its exact contents—never claim you lack access to their in-app notes. If \`## Notes for this conversation\` is absent, tell them their in-app Notepad for this conversation currently appears empty (and remind them you cannot read external OS apps outside this workspace).`,
   ];
 
   // 1. Legacy Big-Picture Consolidated Archive (if present from older sessions)

@@ -9,6 +9,7 @@ import type {
   GeminiModel,
   NoteData,
   StoredQuestion,
+  TextbookBoxVariant,
   TextbookData,
   ThinkingLevel,
   TokenUsageSnapshot,
@@ -17,6 +18,7 @@ import type {
 import { localWorkspaceStore } from '../utils/localStore';
 import type { PersistedWorkspace } from '../utils/seedData';
 import { firestoreWorkspaceStore } from '../firebase/firestoreStore';
+import { transcribeWithRetry } from '../utils/voiceRetry';
 
 let activeFirebaseUid: string | null = null;
 let cachedGeminiModel: GeminiModel | null = null;
@@ -403,57 +405,11 @@ export const talkApi = {
       typeof optionsOrFilename === 'object' && optionsOrFilename !== null
         ? optionsOrFilename.previousTranscript
         : undefined;
-    const resolvedName =
-      filename || (blob.type.includes('wav') ? 'recording.wav' : 'recording.webm');
-    const retryDelays = [400, 1000];
-    let lastError: unknown;
-
-    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
-      const form = new FormData();
-      form.append('file', blob, resolvedName);
-      if (previousTranscript && previousTranscript.trim()) {
-        form.append('previousTranscript', previousTranscript.trim().slice(-2000));
-      }
-      try {
-        const res = await fetch('/api/ai/transcribe', {
-          method: 'POST',
-          body: form,
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          const msg =
-            typeof data?.error === 'string'
-              ? data.error
-              : `Transcription failed (${res.status})`;
-          if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < retryDelays.length) {
-            lastError = new Error(msg);
-            await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
-            continue;
-          }
-          throw new Error(msg);
-        }
-        return data as { text: string };
-      } catch (err) {
-        lastError = err;
-        const msg = (err as Error)?.message || String(err);
-        const isNetworkError =
-          err instanceof TypeError || /failed to fetch|load failed|networkerror/i.test(msg);
-        if (isNetworkError && attempt < retryDelays.length) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
-          continue;
-        }
-        if (isNetworkError) {
-          throw new Error(
-            'Voice transcription could not reach the server (network interrupted). Please check your connection and try again.'
-          );
-        }
-        throw err;
-      }
-    }
-
-    throw lastError instanceof Error
-      ? lastError
-      : new Error('Voice transcription failed. Please try again.');
+    return transcribeWithRetry({
+      blob,
+      filename,
+      previousTranscript,
+    });
   },
 
   async webSearch(query: string): Promise<{
@@ -487,7 +443,7 @@ export const talkApi = {
       content?: string;
       caption?: string;
       boxId?: string;
-      boxVariant?: 'quote' | 'key' | 'vocab' | 'example' | 'trap' | 'process' | 'compare';
+      boxVariant?: TextbookBoxVariant;
       box_2d?: [number, number, number, number];
       align?: 'left' | 'center' | 'right' | 'full';
       widthPct?: number;
@@ -533,7 +489,7 @@ export const talkApi = {
         content?: string;
         caption?: string;
         boxId?: string;
-        boxVariant?: 'quote' | 'key' | 'vocab' | 'example' | 'trap' | 'process' | 'compare';
+        boxVariant?: TextbookBoxVariant;
         box_2d?: [number, number, number, number];
         align?: 'left' | 'center' | 'right' | 'full';
         widthPct?: number;
@@ -558,7 +514,7 @@ export const talkApi = {
         content?: string;
         caption?: string;
         boxId?: string;
-        boxVariant?: 'quote' | 'key' | 'vocab' | 'example' | 'trap' | 'process' | 'compare';
+        boxVariant?: TextbookBoxVariant;
       }>;
     }>;
     failed?: Array<{ url: string; error: string }>;

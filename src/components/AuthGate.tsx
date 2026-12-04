@@ -159,7 +159,7 @@ export function AuthGate({
   });
 
   return (
-    <main className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6 select-none">
+    <main className="min-h-dvh w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6 select-none">
       <h1 className="sr-only">Sign in or sign up with Google</h1>
 
       <div className="w-full max-w-md flex flex-col items-center">

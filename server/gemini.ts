@@ -28,9 +28,10 @@ import {
 } from '../src/utils/textbookLayout.ts';
 
 import { GeminiKeyPool } from './geminiKeyPool.ts';
+import { assertPublicHttpUrl, fetchPublicHttp } from './urlGuard.ts';
 
 export const GEMINI_CHAT_MODEL: GeminiModel = 'gemini-4-hydrogen';
-export const GEMINI_STT_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_STT_MODEL = 'gemini-3.5-transcribe';
 
 const SUPPORTED_RASTER_MIMES = new Set([
   'image/png',
@@ -51,7 +52,11 @@ export function getGeminiKey(): string {
   return geminiKeyPool.getActiveKey();
 }
 
-function createGeminiClientForKey(apiKey: string, apiVersion?: string): GoogleGenAI {
+function createGeminiClientForKey(
+  apiKey: string,
+  apiVersion?: string,
+  timeoutMs?: number
+): GoogleGenAI {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured. Check Settings > Secrets.');
   }
@@ -59,6 +64,7 @@ function createGeminiClientForKey(apiKey: string, apiVersion?: string): GoogleGe
     apiKey,
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
+      ...(typeof timeoutMs === 'number' ? { timeout: timeoutMs } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -199,7 +205,9 @@ export function formatGeminiError(err: unknown): string {
 
 function isTransientError(err: unknown): boolean {
   const msg = (err as Error)?.message || String(err);
-  return /503|UNAVAILABLE|high demand|ECONNRESET|ETIMEDOUT/i.test(msg);
+  return /429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|UND_ERR|timed out|timeout/i.test(
+    msg
+  );
 }
 
 async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -555,67 +563,61 @@ export async function transcribeWithGemini(
   const normalizedMime = rawMime.startsWith('audio/') ? rawMime : 'audio/webm';
   const base64Audio = audioBuffer.toString('base64');
   const contextTail = typeof previousTranscript === 'string'
-    ? previousTranscript.trim().slice(-2000)
+    ? previousTranscript.trim().slice(-800)
     : '';
   const promptText = contextTail
     ? [
-        'Transcribe ONLY the spoken words in the attached audio clip accurately.',
-        'Return only the newly spoken transcript text, or an empty string if there is no speech.',
-        'The text below is the already-transcribed speech from earlier in this same recording session. Use it ONLY to preserve the same language/script, domain terminology, and sentence continuation/casing (for example, do not capitalize or restart a sentence if the prior text ended mid-sentence).',
-        'CRITICAL: Do NOT repeat, summarize, or re-emit any words from the prior transcript context—output ONLY what is spoken in this audio clip.',
+        'Transcribe ONLY the spoken words in this audio accurately. Return only the newly spoken text, or an empty string if there is no speech.',
+        'Use the prior transcript below only for language, terminology, and sentence continuation—do NOT repeat any words from it.',
         `<prior_transcript>\n${contextTail}\n</prior_transcript>`,
       ].join('\n\n')
-    : 'Transcribe the spoken words in this audio accurately. Return only the spoken transcript text, or an empty string if there is no speech.';
+    : 'Transcribe this audio accurately. Return only the spoken words, or an empty string if there is no speech.';
 
-  const requestBody = {
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: normalizedMime,
-            data: base64Audio,
-          },
+  const contents = {
+    parts: [
+      {
+        inlineData: {
+          mimeType: normalizedMime,
+          data: base64Audio,
         },
-        {
-          text: promptText,
-        },
-      ],
-    },
-    config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
       },
-    },
+      {
+        text: promptText,
+      },
+    ],
   };
 
-  // Try gemini-3.5-flash-lite first, then fall back to gemini-4-hydrogen if model is unsupported;
-  // any key/rate/network/other failure automatically polls the next API key in the pool.
-  const attempts: Array<{ model: string; apiVersion?: string }> = [
-    { model: GEMINI_STT_MODEL },
-    { model: GEMINI_CHAT_MODEL },
-  ];
+  return geminiKeyPool.execute(
+    async (apiKey) => {
+      const client = createGeminiClientForKey(apiKey, 'v1beta', 25000);
+      const response = await client.models.generateContent({
+        model: GEMINI_STT_MODEL,
+        contents,
+      });
+      const directText = (response.text ?? '').trim();
+      if (directText) return directText;
 
-  return geminiKeyPool.execute(async (apiKey) => {
-    let lastModelError: unknown;
-    for (const attempt of attempts) {
-      try {
-        const client = createGeminiClientForKey(apiKey, attempt.apiVersion);
-        const response = await client.models.generateContent({
-          model: attempt.model,
-          ...requestBody,
-        });
-        return (response.text ?? '').trim();
-      } catch (err) {
-        lastModelError = err;
-        const msg = (err as Error)?.message || String(err);
-        if (/not found|NOT_FOUND|404|is not supported for generateContent/i.test(msg)) {
-          continue;
-        }
-        throw err;
+      const parts = response.candidates?.[0]?.content?.parts;
+      if (Array.isArray(parts)) {
+        const altText = parts
+          .map((part) => {
+            const rec = part as unknown as {
+              text?: string;
+              audioTranscription?: { text?: string };
+            };
+            return rec.text ?? rec.audioTranscription?.text ?? '';
+          })
+          .join('')
+          .trim();
+        if (altText) return altText;
       }
+      return '';
+    },
+    {
+      sweepRetryDelaysMs: [600, 1500],
+      isSweepRetryableError: isTransientError,
     }
-    throw lastModelError;
-  });
+  );
 }
 
 export interface AnalyzedTextbookBlock {
@@ -623,7 +625,19 @@ export interface AnalyzedTextbookBlock {
   content?: string;
   caption?: string;
   boxId?: string;
-  boxVariant?: 'quote' | 'key' | 'vocab' | 'example' | 'trap' | 'process' | 'compare';
+  boxVariant?:
+    | 'quote'
+    | 'key'
+    | 'vocab'
+    | 'example'
+    | 'trap'
+    | 'process'
+    | 'compare'
+    | 'tip'
+    | 'goal'
+    | 'formula'
+    | 'summary'
+    | 'activity';
   box_2d?: [number, number, number, number];
   align?: 'left' | 'center' | 'right' | 'full';
   widthPct?: number;
@@ -892,15 +906,23 @@ SHARED RULES FOR BOTH MODES:
    - Clean Typography — ZERO Automatic Word Highlighting:
      - NEVER invent or inject inline highlight/chip delimiters (\`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`) around words or sentences! Keep body text and list items clean, uniform, and unhighlighted.
      - Use \`**bold**\` and \`*italic*\` ONLY where the printed text itself is bold/italicized (e.g., key bolded terms like \`**بنداره مویرگی**\`, \`**دریچه دولختی**\`, or bold lead-ins like \`**فشار خون:**\`), keeping asterisks cleanly paired in bidirectional RTL/LTR text and never mid-word.
-   - Lists & Tables: Clean Markdown bulleted/numbered lists and tables ONLY when part of the main prose/article—never from diagram labels or website nav/share buttons.
-   - Consistent Framed Boxes & Callout Cards (wrap existing printed boxes/sidebars/quotes cleanly WITHOUT inventing extra prose; keep multi-paragraph cards continuous by starting every line inside the card, including empty divider lines, with \`>\`):
-     - Start EVERY textbook activity, experiment, enrichment, or terminology card with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split a box label like \`بیشتر بدانید\` from its bold topic title below it (ALWAYS combine them: \`> ### بیشتر بدانید — پژواک نگاری قلب (اکوکاردیوگرافی)\`, \`> ### فعالیت ۵ — اندازه‌گیری فشار خون\`).
+   - Lists, Sub-text & Tables: Structure multi-level hierarchy cleanly using standard Markdown lists (\`-\` or \`1.\`) with 4-space indentation (\`    \`) for child explanations/sub-points underneath parent items, and valid GFM Markdown tables (\`| Col1 | Col2 |\n| :--- | :--- |\n| Val1 | Val2 |\` on consecutive single lines—NEVER insert blank lines between table rows) ONLY when part of the main prose/article—never from diagram labels or website nav/share buttons.
+   - Consistent Framed Boxes & Callout Cards (wrap existing printed boxes/sidebars/quotes cleanly WITHOUT inventing extra prose; NEVER split a box/tip header from its body into two separate \`>\` blocks — ALWAYS keep title + all body paragraphs inside ONE single \`>\` box by starting every line, including empty divider lines, with \`>\`; choose the matching tag so each box type looks visually distinct):
+     - Start EVERY textbook activity, experiment, enrichment, tip, or terminology card with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split a box label like \`بیشتر بدانید\` or \`نکته طلایی تعمیرکار:\` from its explanatory paragraph below it into two separate \`>\` cards! Correct single-box form:
+       > [!TIP] نکته طلایی تعمیرکار
+       >
+       > تمام تراشه‌ها و قطعات هوشمند موبایل...
+     - \`> [!GOAL]\` for chapter/lesson goal & learning objective callouts (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Learning Objectives\`).
+     - \`> [!FORMULA]\` for key laws, equations, and formula highlights (\`$$...$$\`, \`فرمول\`, \`قانون اہم\`).
+     - \`> [!SUMMARY]\` for summary / takeaway boxes (\`جمع‌بندی\`, \`خلاصه فصل\`, \`Key Takeaway\`).
      - \`> [!VOCAB]\` for terminology/word-origin boxes (even if no explicit heading was printed, e.g. \`تاجی (Coronary / کرونر)\` word breakdowns). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`) — NEVER write \`ترمینولوژی\` and NEVER write English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`). NEVER duplicate both labels.
      - \`> [!KEY]\` for enrichment/reference sidebars and key rules (e.g., \`> ### بیشتر بدانید — <title>\`, \`> ### نکته — <title>\`, key principles).
+     - \`> [!TIP]\` for practical tips/tricks/advice sidebars (e.g., \`> [!TIP] **نکته طلایی تعمیرکار:**\` + \`> body...\` inside the SAME \`>\` box).
      - \`> [!EXAMPLE]\` for worked examples or case studies.
-     - \`> [!TRAP]\` for explicit warnings/caution boxes.
+     - \`> [!TRAP]\` for explicit warnings/caution boxes (\`تذکر\`, \`هشدار\`, \`توجه\`).
      - \`> [!PROCESS]\` for explicit multi-step sequence boxes and \`> [!COMPARE]\` for direct comparisons.
-     - Plain \`>\` blockquotes for printed activity/experiment/discussion boxes (such as \`> ### فعالیت ۱ — تشریح قلب گوسفند\`, \`آزمایش\`, \`فکر کنید\`, \`گفت‌وگو کنید\`, \`خود را بیازمایید\`, \`کار در کلاس\`) or direct literary quotes.
+     - \`> [!ACTIVITY]\` (or \`>\` with \`### فعالیت ...\`) for printed activity/experiment/discussion boxes (\`فعالیت\`, \`آزمایش\`, \`فکر کنید\`, \`گفت‌وگو کنید\`, \`خود را بیازمایید\`, \`کار در کلاس\`). Use plain \`>\` for literary pull-quotes.
+   - Bilingual Headings & Numbered Items: Preserve natural document language order (e.g., \`1. رساناها (Conductors):\`) without converting Persian numbered items into English-first order.
    - Math & Formulas: Inline $...$ and display $$...$$.
    - Reading Order: For multi-column book prose, read each column completely in natural reading order (RTL for Persian/Arabic, LTR for English). For webpages, ignore UI/ad sidebars completely and read only the main article column.
 4. IMAGE PLACEHOLDER BOXES WITH SUBTITLES ([[IMAGE_BOX: subtitle]]):
@@ -1121,16 +1143,18 @@ async function fetchWebpageHtmlMetadata(url: string): Promise<WebpageHtmlMetadat
   const delays = [350];
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
-      const res = await fetch(url, {
-        redirect: 'follow',
-        signal: AbortSignal.timeout(5000),
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
+      const res = await fetchPublicHttp(
+        url,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
         },
-      });
+        { timeoutMs: 5000, maxBytes: 512 * 1024 }
+      );
       if (!res.ok) {
         if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < delays.length) {
           await waitWithAbort(delays[attempt]);
@@ -1142,8 +1166,7 @@ async function fetchWebpageHtmlMetadata(url: string): Promise<WebpageHtmlMetadat
       if (ct && !ct.includes('html') && !ct.includes('xml')) {
         return {};
       }
-      const html = await res.text();
-      return extractWebpageMetadataFromHtml(html.slice(0, 260000), res.url || url);
+      return extractWebpageMetadataFromHtml(res.text.slice(0, 260000), res.url || url);
     } catch {
       if (attempt < delays.length) {
         await waitWithAbort(delays[attempt]);
@@ -1219,9 +1242,9 @@ RULES:
    - NEVER insert inline highlight/chip delimiters (\`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`) around words or phrases. Keep article prose clean and readable.
    - Use \`**bold**\` and \`*italic*\` only where the article itself emphasizes a term or structural anchor.
    - Callout Cards (use ONLY for genuinely distinct sidebars/boxes or key summary/definition callouts verbatim, prefixing every line inside multi-paragraph callouts with \`>\`, including blank divider lines):
-     - \`> [!KEY]\`, \`> [!EXAMPLE]\`, \`> [!TRAP]\`, \`> [!PROCESS]\`, \`> [!VOCAB]\`, \`> [!COMPARE]\`
+     - \`> [!GOAL]\`, \`> [!KEY]\`, \`> [!TIP]\`, \`> [!FORMULA]\`, \`> [!SUMMARY]\`, \`> [!EXAMPLE]\`, \`> [!TRAP]\`, \`> [!PROCESS]\`, \`> [!VOCAB]\`, \`> [!COMPARE]\`
      - Standard \`>\` blockquotes for direct verbatim quotes from people or reports.
-   - Use clean Markdown lists (\`-\` or \`1.\`), Markdown comparison tables when structured comparisons exist, and KaTeX \`$...$\` / \`$$...$$\` + fenced code blocks where appropriate.
+   - Use clean nested Markdown lists (\`-\` or \`1.\`) with 4-space indentation (\`    \`) for child sub-points/explanations, valid contiguous GFM Markdown comparison tables (header, \`| :--- | :--- |\` separator, and rows on consecutive single lines with ZERO blank lines between rows) when structured comparisons exist, and KaTeX \`$...$\` / \`$$...$$\` + fenced code blocks where appropriate.
 5. EDITORIAL ARTICLE IMAGE BOXES (\`[[IMAGE_BOX: ...]]\`):
    - Emit standalone \`[[IMAGE_BOX: <caption or concise subject description>]]\` at the exact position of genuine editorial photos, charts, or diagrams in the main article (including the main hero photo right under the headline/byline if an editorial hero photo was detected).
    - Strip generic prefixes like \`Image 1:\`; if a printed caption follows an image, put it inside \`[[IMAGE_BOX: ...]]\` without duplicating it beneath.
@@ -1270,7 +1293,8 @@ function parseJinaReaderMarkdown(raw: string): { title: string; body: string } {
 async function fetchWithJinaReader(
   url: string
 ): Promise<{ url: string; raw_content: string; images: string[]; title?: string }> {
-  const res = await fetch(`https://r.jina.ai/${url}`, {
+  const safeTarget = await assertPublicHttpUrl(url);
+  const res = await fetch(`https://r.jina.ai/${safeTarget.href}`, {
     signal: AbortSignal.timeout(15000),
     headers: {
       Accept: 'text/markdown',
@@ -1357,16 +1381,18 @@ function htmlToRoughMarkdown(html: string, url: string): { title: string; markdo
 async function fetchDirectHtmlAsMarkdown(
   url: string
 ): Promise<{ url: string; raw_content: string; images: string[]; title?: string }> {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(12000),
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
+  const res = await fetchPublicHttp(
+    url,
+    {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
     },
-  });
+    { timeoutMs: 12000, maxBytes: 2 * 1024 * 1024 }
+  );
 
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} (${res.statusText || 'Blocked'})`);
@@ -1377,7 +1403,7 @@ async function fetchDirectHtmlAsMarkdown(
     throw new Error(`Unsupported content type: ${contentType}`);
   }
 
-  const body = await res.text();
+  const body = res.text;
   if (!body.trim() || /just a moment\.\.\.|cf-browser-verification|access denied/i.test(body.slice(0, 1500))) {
     throw new Error('Website blocked automated access.');
   }
@@ -1404,6 +1430,7 @@ async function extractWebpageWithGeminiUrlContext(params: {
   model?: GeminiModel;
   documentContext?: string;
 }): Promise<{ title: string; markdown: string } | null> {
+  const safeTarget = await assertPublicHttpUrl(params.url);
   const model = params.model || GEMINI_CHAT_MODEL;
   const contextHint = (params.documentContext || '').trim().slice(0, 600);
 
@@ -1412,7 +1439,7 @@ async function extractWebpageWithGeminiUrlContext(params: {
     const response = await ai.models.generateContent({
       model,
       contents: [
-        `Fetch and transcribe the FULL main article from this exact URL verbatim: ${params.url}`,
+        `Fetch and transcribe the FULL main article from this exact URL verbatim: ${safeTarget.href}`,
         contextHint ? `Preceding textbook context:\n${contextHint}` : '',
         [
           'Output ONLY clean Markdown for the primary article:',
@@ -1477,9 +1504,25 @@ export async function scrapeTextbookUrlsWithTavily(params: {
     );
   }
 
-  const urls = params.urls.map((u) => u.trim()).filter(Boolean).slice(0, 5);
-  if (urls.length === 0) {
+  const rawUrls = params.urls.map((u) => u.trim()).filter(Boolean).slice(0, 5);
+  if (rawUrls.length === 0) {
     throw new Error('At least one valid website URL is required.');
+  }
+
+  const urls: string[] = [];
+  let firstValidationError = '';
+  for (const rawUrl of rawUrls) {
+    try {
+      const checked = await assertPublicHttpUrl(rawUrl);
+      urls.push(checked.href);
+    } catch (err) {
+      if (!firstValidationError) {
+        firstValidationError = err instanceof Error ? err.message : 'Invalid website URL.';
+      }
+    }
+  }
+  if (urls.length === 0) {
+    throw new Error(firstValidationError || 'At least one valid public website URL is required.');
   }
 
   let extracted = await callTavilyExtract(tavilyKey, urls, 'advanced');
@@ -1705,8 +1748,8 @@ export async function fixTextbookPackageFormatWithGemini(params: {
         model,
         contents: promptText,
         config: {
-          systemInstruction: `You are performing the final holistic formatting pass on a complete scanned study package (multi-page textbook upload or article batch).
-Your ONLY job is to unify structure, hierarchy, and formatting across the entire package WITHOUT altering, paraphrasing, translating, summarizing, or dropping ANY printed word.
+          systemInstruction: `You are performing the final holistic formatting pass on a complete study package (uploaded Word .docx / text document, scanned textbook pages, PDF, or article batch).
+Your ONLY job is to unify structure, hierarchy, diagrams, math, callout boxes, and textbook formatting across the entire package WITHOUT altering, paraphrasing, translating, summarizing, or dropping ANY printed/written word.
 
 STRICT INVARIANTS:
 1. 100% VERBATIM WORDINGS: Preserve every sentence, term, number, equation, footnote, table cell, and list item word-for-word in its original language (Persian/Farsi, English, Arabic, etc.). Never add commentary or invent titles.
@@ -1714,20 +1757,40 @@ STRICT INVARIANTS:
    - Every [[TB_FIG_N]] token (e.g. [[TB_FIG_0]], [[TB_FIG_1]]) MUST remain verbatim on its own line (either standalone \`[[TB_FIG_N]]\` in prose, or \`> [[TB_FIG_N]]\` when embedded inside a \`>\` activity/experiment/callout box)—never rename, omit, duplicate, or wrap it inside headings/lists.
    - Keep/place each \`[[TB_FIG_N]]\` at the exact pedagogical spot where the text discusses it; if it belongs inside a \`فعالیت\`, \`آزمایش\`, \`بیشتر بدانید\`, or \`کار در کلاس\` box, place \`> [[TB_FIG_N]]\` **INSIDE** that single continuous \`>\` box without breaking the box into two separate cards!
    - If a plain text caption line right above or below \`[[TB_FIG_N]]\` duplicates the figure's own caption (e.g. standalone \`شکل ۴ـ دریچه‌های قلب\`), remove that redundant duplicate caption line outside the box.
-3. UNIVERSAL HEADING HIERARCHY & UNIFIED TITLES:
-   - \`#\`: Top division / Chapter / Unit / Part / Book Opener or Main Article Headline ONLY (e.g., \`فصل ۴\`, \`بخش ۲\`, \`Chapter 4\`, \`Unit 1\`). Combine separated labels and titles into ONE line: \`# فصل ۴ — گردش مواد در بدن\`, \`# Chapter 4 — Circulation\`.
-   - \`##\`: Subordinate Lesson / Lecture / Major Section directly under a Chapter (e.g., \`گفتار ۱\`, \`درس ۲\`, \`Lesson 1\`, \`4.1 ...\`), ALWAYS combining label + title: \`## گفتار ۱ — قلب\`. Never leave \`گفتار\` or \`Lesson\` at \`#\`!
-   - \`###\`: Topic subheadings inside a lesson (\`### سرخرگ‌ها\`) and printed activity/box headers (\`### فعالیت ۵ — اندازه‌گیری فشار خون\`).
-   - \`####\`: Minor subdivisions beneath \`###\`.
-4. CROSS-PAGE CONTINUITY & UNIFIED BOXES (CRITICAL):
-   - Carefully inspect every transition between pages! Frequently a single box/section — such as an experiment (\`آزمایش\`), activity (\`فعالیت\`), enrichment box (\`بیشتر بدانید\`), discussion (\`گفت‌وگو کنید\`, \`فکر کنید\`), self-test (\`خود را بیازمایید\`), classwork (\`کار در کلاس\`), or English \`Activity\` / \`Experiment\` / \`Lab\` — starts near the bottom of one page and continues its numbered steps, figures, or concluding questions onto the top of the next page (sometimes appearing outside \`>\` or as a second disconnected box).
-   - Merge all steps, figures (\`> [[TB_FIG_N]]\`), questions, and paragraphs belonging to that same continued \`آزمایش\` / \`فعالیت\` / callout box seamlessly into ONE single unified \`>\` card (prefixing every line inside the card, including empty divider lines, with \`>\`)—do NOT split one box across two cards or leave its continuation unboxed!
-   - Join sentences or list sequences that were awkwardly split across page breaks while keeping distinct paragraphs separated by blank lines (\n\n).
+3. UNIVERSAL HEADING & INDENTED HIERARCHY STRUCTURE (CRITICAL FOR HIERARCHY GUIDE RAILS):
+   - Use strict logical heading depth so vertical hierarchy guide lines (rendered on the right for Persian/RTL and on the left for English/LTR) trace the exact outline:
+     - \`#\`: Top division / Chapter / Unit / Part / Book Opener or Main Article Headline ONLY (e.g., \`فصل ۱\`, \`فصل ۴\`, \`بخش ۲\`, \`Chapter 4\`, \`Unit 1\`). Promote standalone chapter lines without \`#\` to \`#\`. Combine separated labels and titles into ONE line: \`# فصل ۴ — گردش مواد در بدن\`, \`# Chapter 4 — Circulation\`.
+     - \`##\`: Subordinate Lesson / Lecture / Major or Hyphenated Section directly under a Chapter (e.g., \`گفتار ۱\`, \`درس ۲\`, \`۱-۱. ...\`, \`1-2. ...\`, \`4.1 ...\`, \`Lesson 1\`, \`جمع‌بندی طلایی\`, \`ایستگاه گفتگو و خودآزمایی\`), ALWAYS promoting standalone section lines to \`##\` and combining label + title: \`## گفتار ۱ — قلب\`, \`## ۱-۱ — ماهیت الکتریسیته\`. Never leave \`گفتار\` or \`Lesson\` at \`#\`!
+     - \`###\`: Topic subheadings inside a section (\`### سرخرگ‌ها\`, \`### ۱. ولتاژ (Voltage - V)\`) and printed activity/box headers (\`### فعالیت ۵ — اندازه‌گیری فشار خون\`). Do NOT collapse distinct sub-topics into flat paragraphs.
+     - \`####\`: Minor subdivisions or fine sub-cases directly beneath a \`###\` topic.
+   - NESTED LISTS & CHILD SUB-TEXT: Whenever numbered or bulleted points have explanatory sub-paragraphs, nested bullet breakdowns, or sub-steps beneath them, preserve/indent those child lines with 4 leading spaces (\`    \`) beneath their parent item so the hierarchy guide rail connects parent -> child visually.
+4. CROSS-PAGE CONTINUITY, DIAGRAMS, MATH & CLEAN TABLES:
+   - Carefully inspect transitions across sections/pages! Merge all steps, figures (\`> [[TB_FIG_N]]\`), questions, and paragraphs belonging to a continued \`آزمایش\` / \`فعالیت\` / callout box seamlessly into ONE single unified \`>\` card (prefixing every line inside the card, including empty divider lines, with \`>\`).
+   - Join awkwardly broken soft-wrapped sentences across lines while keeping distinct paragraphs separated by blank lines (\n\n).
+   - TABLES / CHARTS (CRITICAL): Output every Markdown table cleanly as ONE contiguous GFM table (header row, \`| :--- | :--- |\` separator row, and ALL data rows on consecutive single newlines \`\n\`—NEVER put blank lines \`\n\n\` between table rows!). Keep every table cell 100% verbatim on its row.
+   - DIAGRAMS & FLOWCHARTS: Never collapse or alter ASCII/Unicode box-drawing diagrams (\`┌─┐│└─┘\`, \`+---+\`, \`|...|\`), circuit sketches, or hierarchy trees (\`├──\`, \`└──\`). Wrap multi-line ASCII/Unicode diagrams cleanly inside fenced \`\`\`diagram ... \`\`\` blocks with exact alignment intact. Keep arrow flowchains (\`A -> B -> C\`) intact.
+   - MATH & ESCAPES: Wrap unambiguous mathematical equations or formulas (like \`I = \\frac{V}{R}\` or \`P = V \\times I\`) cleanly in inline \`$...$\` or display \`$$...$$\`. Clean stray backslash-escaped punctuation like \`\\!\` to \`!\`.
    - Remove any stray lone page-number lines (e.g. standalone \`۴۸\` or \`Page 48\`).
-5. CONSISTENT CALLOUT CARDS & CLEAN TYPOGRAPHY:
-   - Start EVERY textbook callout/activity card (\`فعالیت\`, \`آزمایش\`, \`بیشتر بدانید\`, \`نکته\`, \`واژه‌شناسی\`, \`فکر کنید\`, \`گفت‌وگو کنید\`, \`خود را بیازمایید\`, \`کار در کلاس\`) with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split \`بیشتر بدانید\` from its bold topic title below it (combine them as \`> ### بیشتر بدانید — پژواک نگاری قلب (اکوکاردیوگرافی)\`).
-   - TERMINOLOGY / WORD-ORIGIN BOXES: Detect terminology boxes even if the page text didn't print a heading (e.g., \`تاجی (Coronary / کرونر)\` word breakdown). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`)—NEVER write \`ترمینولوژی\` and NEVER write English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`). Never emit both labels twice!
-   - Prefix blank lines inside multi-paragraph boxes with \`>\`.
+5. VARIED SEMANTIC CALLOUT CARDS & CLEAN TYPOGRAPHY (CRITICAL — NEVER SPLIT HEADER FROM BODY):
+   - Differentiate callout cards cleanly by purpose (never lump goals, tips, formulas, warnings, summaries, and terminology into identical generic blue cards!) and keep header + ALL explanatory paragraphs inside ONE continuous \`>\` box (prefixing every line, including blank divider lines, with \`>\`):
+     - \`> [!GOAL]\`: Chapter goals / learning objectives (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Chapter Goal\`).
+     - \`> [!TIP]\`: Practical pro tips, repairman tricks, intuition (\`نکته طلایی تعمیرکار\`, \`یک نکته کاربردی\`, \`Pro Tip\`).
+     - \`> [!KEY]\`: Key scientific rules, enrichments, definitions (\`بیشتر بدانید\`, \`نکته کلیدی\`, \`Key Point\`).
+     - \`> [!FORMULA]\`: Core equations / laws (\`$$I = \\frac{V}{R}$$\`, \`قانون اہم\`, \`Key Formula\`).
+     - \`> [!TRAP]\`: Warnings, cautions, common pitfalls (\`تذکر\`, \`هشدار\`, \`توجه\`, \`Warning\`).
+     - \`> [!EXAMPLE]\`: Worked examples & analogies (\`مثال\`, \`Worked Example\`).
+     - \`> [!VOCAB]\`: Word origins / terminology (\`واژه‌شناسی\`, \`Terminology\`).
+     - \`> [!PROCESS]\` / \`> [!COMPARE]\`: Multi-step sequences & side-by-side comparisons.
+     - \`> [!SUMMARY]\`: Key takeaways / summaries (\`جمع‌بندی\`, \`Summary\`).
+     - \`> [!ACTIVITY]\` (or \`>\` with \`### فعالیت ...\`): Activities, experiments, discussions (\`فعالیت\`, \`آزمایش\`, \`فکر کنید\`, \`گفت‌وگو کنید\`, \`خود را بیازمایید\`, \`کار در کلاس\`).
+   - NEVER emit a bare blank line without \`>\` between a tip/callout title and its explanation (that splits one box into two separate boxes!).
+   - Example of REQUIRED unified format:
+     > [!TIP] نکته طلایی تعمیرکار
+     >
+     > تمام تراشه‌ها، پردازنده‌ها و قطعات هوشمند موبایل از «نیمه‌رساناها» ساخته شده‌اند...
+   - Use \`> ### <label> — <title>\` for labeled sections/activities — NEVER use \`##\` inside \`>\`, and NEVER split a label from its topic title.
+   - TERMINOLOGY / WORD-ORIGIN BOXES: Detect terminology boxes even if no heading was printed (e.g., \`تاجی (Coronary / کرونر)\` word breakdowns). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`)—NEVER write \`ترمینولوژی\` or English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`).
+   - Always prefix blank lines inside multi-paragraph boxes with \`>\`.
    - ZERO AUTOMATIC WORD HIGHLIGHTS: Never emit \`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`; strip any leftover inline highlight delimiters while preserving real \`**bold**\`, \`*italic*\`, math \`$...$\`, and \`C++\`.`,
           ...(model === 'gemini-3.5-flash-lite'
             ? {}
@@ -1777,7 +1840,10 @@ STRICT INVARIANTS:
   const stripForLen = (s: string) =>
     s
       .replace(/\[\[\s*TB_FIG_\d+\s*\]\]/g, '')
-      .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`)/g, '')
+      .replace(/\[!(?:KEY|NOTE|TIP|TRAP|WARNING|CAUTION|IMPORTANT|EXAMPLE|PROCESS|STEPS|FLOW|VOCAB|TERM|ETYMOLOGY|WORDS|COMPARE|VS|CONTRAST|GOAL|OBJECTIVE|OBJECTIVES|FOCUS|FORMULA|LAW|EQUATION|SUMMARY|TAKEAWAY|ACTIVITY|EXERCISE|DISCUSSION|EXPERIMENT)\]/gi, '')
+      .replace(/^\s*```(?:diagram|mermaid|ascii|flowchart)?\s*$/gm, '')
+      .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/gm, '')
+      .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`|\$)/g, '')
       .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•]\s+|\d+[.)]\s+)/gm, '')
       .replace(/\s+/g, '');
 

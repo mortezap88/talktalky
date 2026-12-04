@@ -1,4 +1,9 @@
-import type { TextbookConvertedBlock, TextbookFigureAlign } from '../types/talk';
+import type {
+  TextbookBoxVariant,
+  TextbookConvertedBlock,
+  TextbookFigureAlign,
+} from '../types/talk';
+import { isBoxDrawingLine } from './diagramLayout';
 
 export const DEFAULT_FLOAT_WIDTH_PCT = 42;
 export const DEFAULT_CENTER_WIDTH_PCT = 64;
@@ -663,6 +668,7 @@ export function coalesceAdjacentTextBlocks(
         .trimEnd();
       const endsStructural =
         /^(#{1,6}\s|[-*•]\s|[0-9۰-۹٠-٩]+[.)]\s|[|>`])/.test(prevLastLine) ||
+        isBoxDrawingLine(prevLastLine) ||
         /\$\$$/.test(prevTrimmed);
       const endsComplete =
         endsStructural ||
@@ -675,10 +681,16 @@ export function coalesceAdjacentTextBlocks(
             /\b(?:19|20)\d{2}$/.test(prevCleanEnd)));
       const startsStructural =
         /^(#{1,6}\s|[-*•]\s|[0-9۰-۹٠-٩]+[.)]\s|[|>`])/.test(text) ||
+        isBoxDrawingLine(text.split('\n')[0] || '') ||
         /\$\$/.test(text.split('\n')[0] || '') ||
         /^[A-Z0-9\u0600-\u06FF].*:\s/.test(text.split('\n')[0] || '');
 
-      const separator = !endsComplete && !startsStructural ? ' ' : '\n\n';
+      const isAdjacentTableContinuation = shouldJoinTableBlocksWithNewline(prevTrimmed, text);
+      const separator = isAdjacentTableContinuation
+        ? '\n'
+        : !endsComplete && !startsStructural
+          ? ' '
+          : '\n\n';
       merged[merged.length - 1] = {
         ...prev,
         content: `${prevTrimmed}${separator}${text}`,
@@ -1074,7 +1086,9 @@ export function applyLineDraggedFigurePlacement(params: {
  * tables, and single-spaced lists intact.
  */
 export function splitMarkdownIntoParagraphs(raw: string): string[] {
-  const normalized = raw.replace(/\r\n/g, '\n');
+  const normalized = normalizeMarkdownTables(
+    unifySplitMarkdownCallouts(raw.replace(/\r\n/g, '\n'))
+  );
   const lines = normalized.split('\n');
   const chunks: string[] = [];
   let buf: string[] = [];
@@ -1083,7 +1097,15 @@ export function splitMarkdownIntoParagraphs(raw: string): string[] {
   let inDisplayMath = false;
 
   const flushBuf = () => {
-    const joined = buf.join('\n').trim();
+    const rawJoined = buf.join('\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
+    if (!rawJoined.trim()) {
+      buf = [];
+      return;
+    }
+    const containsDiagram = buf.some((l) => isBoxDrawingLine(l));
+    const startsWithSubtextIndent = /^(?: {4,}|\t)/.test(buf[0] || '');
+    const joined =
+      containsDiagram || startsWithSubtextIndent ? rawJoined.trimEnd() : rawJoined.trim();
     if (joined) {
       chunks.push(joined);
     }
@@ -1346,8 +1368,82 @@ export function dedupeAdjacentFigureCaptions<
   return work.filter((b) => b.type === 'figure' || Boolean(b.content?.trim()));
 }
 
-function mapBoxVariantFromTag(rawTag: string): NonNullable<TextbookConvertedBlock['boxVariant']> {
-  const upper = rawTag.toUpperCase();
+export type SemanticBoxVariant = TextbookBoxVariant;
+
+export type HeadingVariant =
+  | 'hero'
+  | 'section'
+  | 'summary'
+  | 'quiz'
+  | 'pillar'
+  | 'aside'
+  | 'topic'
+  | 'minor';
+
+export function classifyHeadingVariant(level: number, rawText: string): HeadingVariant {
+  if (level <= 1) return 'hero';
+  const cleaned = (rawText || '')
+    .trim()
+    .replace(/^\*{1,2}([^*]+)\*{1,2}$/, '$1')
+    .trim();
+  const parsed = splitHeadingLabelAndTitle(cleaned);
+  const combined = `${parsed.label || ''} ${parsed.title || cleaned}`.trim();
+
+  if (level === 2) {
+    if (
+      /(?:جمع[‌\s]*بندی|خلاصه(?:\s+(?:فصل|درس|بخش))?|مرور\s*کلی|summary|key\s*takeaways?|wrap[- ]?up|chapter\s+review)/i.test(
+        combined
+      )
+    ) {
+      return 'summary';
+    }
+    if (
+      /(?:خودآزمایی|خود\s*را\s*بیازمایید|ایستگاه\s*گفت[‌\s]*و[‌\s]*گو|پرسش(?:‌ها|های)?|تمرین(?:‌ها|های)?|آزمون|ارزشیابی|self[- ]?test|quiz|check\s+yourself|practice\s+questions|review\s+questions|discussion\s+station)/i.test(
+        combined
+      )
+    ) {
+      return 'quiz';
+    }
+    return 'section';
+  }
+
+  if (level === 3) {
+    if (
+      /^(?:[0-9۰-۹٠-٩]+[.)]\s+\S|(?:گام|مرحله|اصل|مفهوم|بخش|قدم|step|part|pillar|concept)\s*[0-9۰-۹٠-٩]+)/i.test(
+        cleaned
+      )
+    ) {
+      return 'pillar';
+    }
+    if (
+      /^(?:یک\s+(?:نکته|اشاره|ظرافت|تذکر)|نکته(?:\s|$|[:\-–—ـ])|توجه(?:\s|$|[:\-–—ـ])|بیشتر\s*بدانید|note\s*[:\-–—]|quick\s*tip|aside|tip\s*[:\-–—]|pro\s*tip|why\s+does|چرا\s)/i.test(
+        cleaned
+      )
+    ) {
+      return 'aside';
+    }
+    return 'topic';
+  }
+
+  return 'minor';
+}
+
+export function mapBoxVariantFromTag(rawTag: string): SemanticBoxVariant {
+  const upper = (rawTag || '').toUpperCase();
+  if (upper === 'TIP') return 'tip';
+  if (upper === 'GOAL' || upper === 'OBJECTIVE' || upper === 'OBJECTIVES' || upper === 'FOCUS') {
+    return 'goal';
+  }
+  if (upper === 'FORMULA' || upper === 'LAW' || upper === 'EQUATION') return 'formula';
+  if (upper === 'SUMMARY' || upper === 'TAKEAWAY') return 'summary';
+  if (
+    upper === 'ACTIVITY' ||
+    upper === 'EXERCISE' ||
+    upper === 'DISCUSSION' ||
+    upper === 'EXPERIMENT'
+  ) {
+    return 'activity';
+  }
   if (upper === 'VOCAB' || upper === 'TERM' || upper === 'ETYMOLOGY' || upper === 'WORDS') {
     return 'vocab';
   }
@@ -1360,24 +1456,166 @@ function mapBoxVariantFromTag(rawTag: string): NonNullable<TextbookConvertedBloc
   return 'key';
 }
 
-function defaultBoxTitleForVariant(
-  variant: NonNullable<TextbookConvertedBlock['boxVariant']>,
+export function classifyCalloutVariantFromText(
+  rawText: string,
+  explicitTag?: string
+): SemanticBoxVariant {
+  if (explicitTag) {
+    return mapBoxVariantFromTag(explicitTag);
+  }
+  const normalized = (rawText || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/^>\s?/gm, '')
+    .trim();
+  if (!normalized) return 'quote';
+
+  const nonEmptyLines = normalized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return 'quote';
+
+  const firstPlain = nonEmptyLines[0]
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^\*{1,2}([^*]+)\*{1,2}/, '$1')
+    .replace(/^__([^_]+)__/, '$1')
+    .trim();
+  const leadSample = `${firstPlain} ${nonEmptyLines[1] || ''}`;
+
+  if (
+    /^(?:هدف(?:\s+(?:این\s+)?فصل|\s+درس|\s+کلی)?|اهداف(?:\s+یادگیری)?|chapter\s+goal|learning\s+objectives?|objectives?|goal)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'goal';
+  }
+
+  if (
+    /^(?:نکته\s+(?:طلایی(?:\s+تعمیرکار(?:ان)?)?|کاربردی|تکنیکی|فنی|تجربی|کوچک|تست|کنکوری|آموزشی)|یک\s+نکته[^\n:]{0,45}|ترفند|pro\s*tip|golden\s*tip|study\s*tip|quick\s*tip|tech\s*tip|rule\s*of\s*thumb|trick)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'tip';
+  }
+
+  if (
+    /^(?:تذکر|هشدار|توجه|احتیاط|خطر|مراقب\s+باشید|اشتباه\s+رایج|warning|caution|watch\s*out|common\s*trap|pitfall|danger|important)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'trap';
+  }
+
+  if (
+    /^(?:واژه[‌\s]*شناسی|ترمینولوژی|ریشه[‌\s]*شناسی|لغت[‌\s]*نامه|terminology|glossary|etymology|vocabulary|key\s*terms?)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'vocab';
+  }
+
+  if (
+    /^(?:جمع[‌\s]*بندی|خلاصه(?:\s+(?:فصل|درس|طلایی))?|summary|key\s*takeaway|takeaway)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'summary';
+  }
+
+  if (
+    /^(?:فعالیت|آزمایش(?:\s*کنید)?|فکر\s*کنید|گفت[‌\s]*و[‌\s]*گو\s*کنید|جمع[‌\s]*آوری\s*اطلاعات|خود\s*را\s*بیازمایید|کار\s*در\s*کلاس|تمرین|activity|experiment|think\s+about\s+it|discussion|exercise|self[- ]?test)(?:\s|$|[:\-–—ـ]|[0-9۰-۹])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'activity';
+  }
+
+  if (
+    /^(?:مثال(?:\s+کاربردی|\s+عددی|\s+واقعی)?|نمونه|example|worked\s+example|case\s+study)(?:\s|$|[:\-–—ـ]|[0-9۰-۹])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'example';
+  }
+
+  if (
+    nonEmptyLines.some((l) => l.includes('||')) ||
+    /^(?:مقایسه|تفاوت|comparison|contrast|vs\.?)(?:\s|$|[:\-–—ـ])/i.test(firstPlain)
+  ) {
+    return 'compare';
+  }
+
+  if (
+    /^(?:مراحل|فرایند|ترتیب|گام[‌\s]*ها|sequence|process|workflow|steps)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'process';
+  }
+
+  const hasDisplayMath =
+    /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/.test(normalized) ||
+    nonEmptyLines.some((l) => /^[A-Za-z]\s*=\s*[^=]/.test(l));
+  if (
+    hasDisplayMath &&
+    (nonEmptyLines.length <= 4 ||
+      /^(?:فرمول|قانون|رابطه|معادله|formula|law|equation)/i.test(leadSample))
+  ) {
+    return 'formula';
+  }
+
+  if (
+    /^(?:نکته(?:\s+مهم|\s+کلیدی|\s+اساسی)?|بیشتر\s*بدانید|یادآوری|پیشنهاد|key\s*point|remember|learn\s*more|note)(?:\s|$|[:\-–—ـ])/i.test(
+      firstPlain
+    )
+  ) {
+    return 'key';
+  }
+
+  return 'quote';
+}
+
+export function classifyBoxGroupVariant(
+  texts: string[],
+  storedVariant?: SemanticBoxVariant
+): SemanticBoxVariant {
+  if (storedVariant && storedVariant !== 'quote') {
+    return storedVariant;
+  }
+  const inferred = classifyCalloutVariantFromText(texts.join('\n'));
+  return inferred !== 'quote' ? inferred : storedVariant || 'quote';
+}
+
+export function defaultBoxTitleForVariant(
+  variant: SemanticBoxVariant,
   isPersian: boolean
 ): string {
   switch (variant) {
     case 'vocab':
       return isPersian ? 'واژه‌شناسی' : 'Terminology';
+    case 'tip':
+      return isPersian ? 'نکته طلایی' : 'Pro Tip';
+    case 'goal':
+      return isPersian ? 'هدف فصل' : 'Chapter Goal';
+    case 'formula':
+      return isPersian ? 'فرمول و قانون' : 'Key Formula';
+    case 'summary':
+      return isPersian ? 'جمع‌بندی' : 'Summary';
+    case 'activity':
+      return isPersian ? 'فعالیت' : 'Activity';
     case 'trap':
-      return isPersian ? 'توجه' : 'Common Trap';
+      return isPersian ? 'توجه و هشدار' : 'Common Trap';
     case 'example':
       return isPersian ? 'مثال' : 'Example';
     case 'process':
       return isPersian ? 'فرایند' : 'Sequence';
     case 'compare':
       return isPersian ? 'مقایسه' : 'Comparison';
+    case 'quote':
+      return isPersian ? 'نقل‌قول' : 'Quote';
     case 'key':
     default:
-      return isPersian ? 'نکته' : 'Key Point';
+      return isPersian ? 'نکته کلیدی' : 'Key Point';
   }
 }
 
@@ -1392,7 +1630,9 @@ function stripOneQuotePrefix(line: string): string {
  * linked via a shared `boxId` & `boxVariant`, and strips duplicate adjacent captions.
  */
 export function parseAnalyzedMarkdownWithImageBoxes(rawMarkdown: string): AnalyzedMarkdownBlock[] {
-  const normalized = (rawMarkdown || '').replace(/\r\n/g, '\n').trim();
+  const normalized = normalizeMarkdownTables(
+    unifySplitMarkdownCallouts((rawMarkdown || '').replace(/\r\n/g, '\n'))
+  ).trim();
   if (!normalized) return [];
 
   const blocks: AnalyzedMarkdownBlock[] = [];
@@ -1430,9 +1670,7 @@ export function parseAnalyzedMarkdownWithImageBoxes(rawMarkdown: string): Analyz
     if (firstNonEmptyIdx !== -1) {
       const tagMatch = strippedLines[firstNonEmptyIdx]
         .trim()
-        .match(
-          /^\[!(KEY|NOTE|TIP|TRAP|WARNING|CAUTION|IMPORTANT|EXAMPLE|PROCESS|STEPS|FLOW|VOCAB|TERM|ETYMOLOGY|WORDS|COMPARE|VS|CONTRAST)\]\s*(.*)$/i
-        );
+        .match(CALLOUT_TAG_LINE_RE);
       if (tagMatch) {
         boxVariant = mapBoxVariantFromTag(tagMatch[1]);
         const rest = (tagMatch[2] || '').trim();
@@ -1460,6 +1698,8 @@ export function parseAnalyzedMarkdownWithImageBoxes(rawMarkdown: string): Analyz
         } else {
           strippedLines[firstNonEmptyIdx] = `### ${defaultLabel} — ${cleanHeadingDecoration(rest)}`;
         }
+      } else {
+        boxVariant = classifyCalloutVariantFromText(joinedInnerRaw);
       }
     }
 
@@ -2292,11 +2532,11 @@ const PREFIXED_TIER1_RE = new RegExp(
 );
 
 const BARE_TIER2_RE = new RegExp(
-  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+\\.[0-9۰-۹٠-٩]+)\\s*[:\\-–—ـ.]?\\s*$`,
+  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*[:\\-–—ـ.]?\\s*$`,
   'i'
 );
 const PREFIXED_TIER2_RE = new RegExp(
-  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+\\.[0-9۰-۹٠-٩]+)\\s*(?:[:\\-–—ـ]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
+  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*(?:[:\\-–—ـ.]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
   'i'
 );
 
@@ -2308,7 +2548,7 @@ const PREFIXED_TIER3_ACTIVITY_RE = new RegExp(
   `^(${TIER3_ACTIVITY_KEYWORD}(?:\\s+${ORDINAL_OR_NUM_TOKEN})?)\\s*(?:[:\\-–—ـ]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
   'i'
 );
-const DECIMAL_TIER3_RE = /^[0-9۰-۹٠-٩]+\.[0-9۰-۹٠-٩]+\.[0-9۰-۹٠-٩]+(?:\s|$|[:\-–—ـ.])/;
+const DECIMAL_TIER3_RE = /^[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+(?:\s|$|[:\-–—ـ.])/;
 
 const NON_MERGEABLE_NEXT_HEADING_RE = new RegExp(
   `^(?:${TIER1_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER3_ACTIVITY_KEYWORD}|شکل\\s*[0-9۰-۹٠-٩]|جدول\\s*[0-9۰-۹٠-٩]|figure\\s*[0-9]|fig\\.?\\s*[0-9]|table\\s*[0-9])(?:\\b|\\s|$|[:\\-–—ـ.])`,
@@ -2447,15 +2687,745 @@ function extractStandaloneBoldTitle(rawLineContent: string): string | null {
   return candidate;
 }
 
+const CALLOUT_TAG_LINE_RE =
+  /^\[!(KEY|NOTE|TIP|TRAP|WARNING|CAUTION|IMPORTANT|EXAMPLE|PROCESS|STEPS|FLOW|VOCAB|TERM|ETYMOLOGY|WORDS|COMPARE|VS|CONTRAST|GOAL|OBJECTIVE|OBJECTIVES|FOCUS|FORMULA|LAW|EQUATION|SUMMARY|TAKEAWAY|ACTIVITY|EXERCISE|DISCUSSION|EXPERIMENT)\](?:\s+(.*))?$/i;
+
+const CALLOUT_KEYWORD_LINE_RE =
+  /^(?:نکته(?:\s+(?:طلایی|مهم|کاربردی|کلیدی|کوچک|تکمیلی|تست|کنکوری|آموزشی|فنی|تعمیرکار(?:ان|ی)?|اصلی|حیاتی|نجات[‌\s]*بخش|[^\n:]{0,40}))*|هدف(?:\s+(?:این\s+)?فصل|\s+درس)?|اهداف(?:\s+یادگیری)?|فرمول|قانون\b|تذکر|هشدار|توجه|بیشتر\s*بدانید|فعالیت|آزمایش(?:\s*کنید)?|فکر\s*کنید|گفت[‌\s]*و[‌\s]*گو\s*کنید|جمع[‌\s]*آوری\s*اطلاعات|خود\s*را\s*بیازمایید|کار\s*در\s*کلاس|واژه[‌\s]*شناسی|ترمینولوژی|جمع[‌\s]*بندی|یادآوری|پیشنهاد|یک\s+نکته[^\n:]{0,50}|pro\s*tip|golden\s*tip|study\s*tip|quick\s*tip|tip|chapter\s+goal|learning\s+objectives?|goal|formula|key\s*point|key\s*takeaway|summary|important(?:\s+note)?|note|warning|caution|trap|common\s*trap|watch\s*out|remember|trick|rule\s*of\s*thumb|example|activity|experiment|learn\s*more|terminology|glossary)(?:\s|$|[:\-–—ـ])/i;
+
+function getNonEmptyTrimmedLines(lines: string[]): string[] {
+  return lines.map((l) => l.trim()).filter(Boolean);
+}
+
+function stripTitleEmphasis(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\*{1,3}([^*\n]+)\*{1,3}$/, '$1')
+    .replace(/^__([^_\n]+)__$/, '$1')
+    .trim();
+}
+
+function isSingleCalloutHeaderLine(rawLine: string, requireExplicitCallout = false): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return false;
+  if (CALLOUT_TAG_LINE_RE.test(trimmed)) return true;
+
+  const isMarkdownHeading = /^#{1,6}\s+/.test(trimmed);
+  const withoutHashes = trimmed.replace(/^#{1,6}\s+/, '').trim();
+  const isWrappedBold = /^(?:\*\*[^*\n]+\*\*|__[^_\n]+__)$/.test(withoutHashes);
+  const plain = stripTitleEmphasis(withoutHashes);
+  if (!plain || plain.length > 130) return false;
+  if (/^\[\[\s*(?:TB_FIG_\d+|IMAGE_BOX|IMAGE_SLOT|DOCX_IMG_\d+)/i.test(plain)) return false;
+
+  const endsWithColon = /[:：]$/.test(plain);
+  const endsWithSentencePunct = /[.!?؟؛]$/.test(plain);
+  const hasCalloutKeyword = CALLOUT_KEYWORD_LINE_RE.test(plain);
+
+  if (requireExplicitCallout) {
+    return (
+      !endsWithSentencePunct &&
+      (hasCalloutKeyword || endsWithColon || (isMarkdownHeading && hasCalloutKeyword))
+    );
+  }
+
+  return (
+    isMarkdownHeading ||
+    endsWithColon ||
+    (isWrappedBold && !endsWithSentencePunct) ||
+    (hasCalloutKeyword && !endsWithSentencePunct)
+  );
+}
+
+function isCalloutHeaderOnlyLines(strippedLines: string[], requireExplicitCallout = false): boolean {
+  const nonEmpty = getNonEmptyTrimmedLines(strippedLines);
+  if (nonEmpty.length === 0 || nonEmpty.length > 2) return false;
+
+  if (nonEmpty.length === 1) {
+    return isSingleCalloutHeaderLine(nonEmpty[0], requireExplicitCallout);
+  }
+
+  const firstTag = nonEmpty[0].match(CALLOUT_TAG_LINE_RE);
+  if (firstTag && !(firstTag[2] || '').trim()) {
+    return isSingleCalloutHeaderLine(nonEmpty[1], requireExplicitCallout);
+  }
+
+  // e.g. `> ### بیشتر بدانید` + `> **عنوان بخش**`
+  if (
+    BARE_TIER3_ACTIVITY_RE.test(cleanHeadingDecoration(nonEmpty[0].replace(/^#{1,6}\s+/, ''))) &&
+    isSingleCalloutHeaderLine(nonEmpty[1], false)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function quoteBlockHasCalloutHeader(strippedLines: string[]): boolean {
+  const nonEmpty = getNonEmptyTrimmedLines(strippedLines);
+  if (nonEmpty.length === 0) return false;
+  return isSingleCalloutHeaderLine(nonEmpty[0], true);
+}
+
+function quoteBlockStartsIndependentCard(strippedLines: string[]): boolean {
+  const nonEmpty = getNonEmptyTrimmedLines(strippedLines);
+  if (nonEmpty.length === 0) return true;
+  const first = nonEmpty[0];
+  if (CALLOUT_TAG_LINE_RE.test(first)) return true;
+  if (/^#{1,6}\s+/.test(first)) return true;
+  if (/^(?:[-—–]\s*\S|ـ\s*\S)/.test(first) && nonEmpty.length === 1) return true;
+  const plain = stripTitleEmphasis(first);
+  if (CALLOUT_KEYWORD_LINE_RE.test(plain) && (/[:：]$/.test(plain) || /^(?:\*\*|__)/.test(first))) {
+    return true;
+  }
+  return false;
+}
+
+function isMergeableProseContinuationRun(lines: string[]): boolean {
+  const nonEmpty = getNonEmptyTrimmedLines(lines);
+  if (nonEmpty.length === 0) return false;
+  const first = nonEmpty[0];
+  if (/^#{1,6}\s+/.test(first)) return false;
+  if (/^(?:```+|~~~+|\$\$|\\\[|---+|\*\*\*+|___+)$/.test(first)) return false;
+  if (/^\[\[\s*(?:TB_FIG_\d+|IMAGE_BOX|IMAGE_SLOT|DOCX_IMG_\d+)/i.test(first)) return false;
+  if (splitHeadingLabelAndTitle(first).tierHint !== null && nonEmpty.length === 1) return false;
+  if (isBoxDrawingLine(lines[0] || '')) return false;
+  return true;
+}
+
+/**
+ * Reunites callout/tip/activity blockquote headers that were separated from their body
+ * across blank lines without `>` prefixes (e.g. `> **نکته طلایی تعمیرکار:**\n\n> متن...`
+ * or `> **نکته طلایی تعمیرکار:**\n\nمتن...`) into a single continuous `>` card.
+ */
+export function unifySplitMarkdownCallouts(rawMarkdown: string): string {
+  const normalized = (rawMarkdown || '').replace(/\r\n/g, '\n');
+  if (!normalized.includes('>')) return normalized;
+
+  type Run =
+    | { kind: 'quote'; lines: string[] }
+    | { kind: 'blank'; lines: string[] }
+    | { kind: 'other'; lines: string[] }
+    | { kind: 'atomic'; lines: string[] };
+
+  const allLines = normalized.split('\n');
+  const runs: Run[] = [];
+  let i = 0;
+
+  while (i < allLines.length) {
+    const line = allLines[i];
+    const trimmed = line.trim();
+
+    if (/^(```+|~~~+)/.test(trimmed)) {
+      const marker = trimmed.match(/^(```+|~~~+)/)![1][0];
+      const atomicLines = [line];
+      i++;
+      while (i < allLines.length) {
+        atomicLines.push(allLines[i]);
+        const endMatch = allLines[i].trim().match(/^(```+|~~~+)/);
+        if (endMatch && endMatch[1][0] === marker) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      runs.push({ kind: 'atomic', lines: atomicLines });
+      continue;
+    }
+
+    if (trimmed.startsWith('$$') && !(trimmed.length > 2 && trimmed.endsWith('$$'))) {
+      const atomicLines = [line];
+      i++;
+      while (i < allLines.length) {
+        atomicLines.push(allLines[i]);
+        if (allLines[i].trim().endsWith('$$')) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      runs.push({ kind: 'atomic', lines: atomicLines });
+      continue;
+    }
+
+    if (trimmed === '') {
+      const blankLines: string[] = [];
+      while (i < allLines.length && allLines[i].trim() === '') {
+        blankLines.push(allLines[i]);
+        i++;
+      }
+      runs.push({ kind: 'blank', lines: blankLines });
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      const qLines: string[] = [];
+      while (i < allLines.length && allLines[i].trim().startsWith('>')) {
+        qLines.push(allLines[i]);
+        i++;
+      }
+      runs.push({ kind: 'quote', lines: qLines });
+      continue;
+    }
+
+    if (
+      /^#{1,6}\s+/.test(trimmed) ||
+      /^(?:---+|\*\*\*+|___+)$/.test(trimmed) ||
+      /^\[\[\s*(?:TB_FIG_\d+|IMAGE_BOX|IMAGE_SLOT|DOCX_IMG_\d+)/i.test(trimmed)
+    ) {
+      runs.push({ kind: 'atomic', lines: [line] });
+      i++;
+      continue;
+    }
+
+    const otherLines: string[] = [];
+    while (i < allLines.length) {
+      const curT = allLines[i].trim();
+      if (
+        curT === '' ||
+        curT.startsWith('>') ||
+        /^(```+|~~~+)/.test(curT) ||
+        curT.startsWith('$$') ||
+        /^#{1,6}\s+/.test(curT) ||
+        /^(?:---+|\*\*\*+|___+)$/.test(curT) ||
+        /^\[\[\s*(?:TB_FIG_\d+|IMAGE_BOX|IMAGE_SLOT|DOCX_IMG_\d+)/i.test(curT)
+      ) {
+        break;
+      }
+      otherLines.push(allLines[i]);
+      i++;
+    }
+    runs.push({ kind: 'other', lines: otherLines });
+  }
+
+  const outRuns: Run[] = [];
+  let r = 0;
+  while (r < runs.length) {
+    const curRun = runs[r];
+    if (curRun.kind !== 'quote') {
+      outRuns.push(curRun);
+      r++;
+      continue;
+    }
+
+    let accQuoteLines = [...curRun.lines];
+    let scan = r + 1;
+
+    while (scan < runs.length) {
+      const maybeBlank = runs[scan];
+      const nextIdx = maybeBlank.kind === 'blank' ? scan + 1 : scan;
+      if (nextIdx >= runs.length) break;
+
+      const candidate = runs[nextIdx];
+      const accStripped = accQuoteLines.map(stripOneQuotePrefix);
+      const headerOnly = isCalloutHeaderOnlyLines(accStripped, false);
+
+      if (candidate.kind === 'quote') {
+        const candStripped = candidate.lines.map(stripOneQuotePrefix);
+        const candFirst = getNonEmptyTrimmedLines(candStripped)[0] || '';
+        const candHasTag = CALLOUT_TAG_LINE_RE.test(candFirst);
+        const canJoinQuote =
+          (headerOnly && !candHasTag) ||
+          (quoteBlockHasCalloutHeader(accStripped) && !quoteBlockStartsIndependentCard(candStripped));
+
+        if (canJoinQuote) {
+          const lastNonEmptyAcc = accQuoteLines[accQuoteLines.length - 1]?.trim() === '>';
+          if (maybeBlank.kind === 'blank' && !lastNonEmptyAcc) {
+            accQuoteLines.push('>');
+          }
+          accQuoteLines.push(...candidate.lines);
+          scan = nextIdx + 1;
+          continue;
+        }
+        break;
+      }
+
+      if (
+        candidate.kind === 'other' &&
+        isCalloutHeaderOnlyLines(accStripped, true) &&
+        isMergeableProseContinuationRun(candidate.lines)
+      ) {
+        const lastNonEmptyAcc = accQuoteLines[accQuoteLines.length - 1]?.trim() === '>';
+        if (maybeBlank.kind === 'blank' && !lastNonEmptyAcc) {
+          accQuoteLines.push('>');
+        }
+        for (const ol of candidate.lines) {
+          accQuoteLines.push(ol.trim() ? `> ${ol.trimStart()}` : '>');
+        }
+        scan = nextIdx + 1;
+        continue;
+      }
+
+      // If an image marker inside a split > box immediately follows a header-only > callout, pull it in if followed by >
+      break;
+    }
+
+    outRuns.push({ kind: 'quote', lines: accQuoteLines });
+    r = scan;
+  }
+
+  return outRuns.map((run) => run.lines.join('\n')).join('\n');
+}
+
+function hasUnescapedTablePipe(line: string): boolean {
+  const trimmed = (line || '').trim();
+  if (!trimmed.includes('|')) return false;
+  let inBacktick = false;
+  let inMath = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (!inBacktick && ch === '$') {
+      if (trimmed[i + 1] === '$') {
+        i++;
+        continue;
+      }
+      inMath = !inMath;
+      continue;
+    }
+    if (!inBacktick && !inMath && ch === '|') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Splits a Markdown table row into trimmed cell strings while respecting
+ * escaped pipes (`\|`), inline code spans (`` `...` ``), and inline math (`$...$`).
+ */
+export function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = (line || '').trim();
+  if (!trimmed) return [];
+
+  const pipeIndices: number[] = [];
+  let inBacktick = false;
+  let inMath = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (!inBacktick && ch === '$') {
+      if (trimmed[i + 1] === '$') {
+        i++;
+        continue;
+      }
+      inMath = !inMath;
+      continue;
+    }
+    if (!inBacktick && !inMath && ch === '|') {
+      pipeIndices.push(i);
+    }
+  }
+
+  if (pipeIndices.length === 0) {
+    return [trimmed.replace(/\\\|/g, '|')];
+  }
+
+  let start = 0;
+  let end = trimmed.length;
+  let activePipes = pipeIndices;
+
+  if (activePipes[0] === 0) {
+    start = 1;
+    activePipes = activePipes.slice(1);
+  }
+  if (activePipes.length > 0 && activePipes[activePipes.length - 1] === end - 1) {
+    end = end - 1;
+    activePipes = activePipes.slice(0, -1);
+  }
+
+  const cells: string[] = [];
+  let cursor = start;
+  for (const pIdx of activePipes) {
+    cells.push(trimmed.slice(cursor, pIdx).trim().replace(/\\\|/g, '|'));
+    cursor = pIdx + 1;
+  }
+  cells.push(trimmed.slice(cursor, end).trim().replace(/\\\|/g, '|'));
+  return cells;
+}
+
+/**
+ * Returns true if a Markdown line is a GFM table separator row (e.g. `| :--- | :--- |`,
+ * `|---|---|`, `--- | ---`, or smart-dash autocorrects like `| :— | :— |`).
+ */
+export function isMarkdownTableSeparatorLine(line: string): boolean {
+  const trimmed = (line || '').trim();
+  if (!hasUnescapedTablePipe(trimmed)) return false;
+  if (!/[-–—]/.test(trimmed)) return false;
+  const cells = splitMarkdownTableRow(trimmed);
+  if (cells.length === 0) return false;
+  let hasMultiDashCell = false;
+  for (const cell of cells) {
+    const normalized = cell.replace(/[–—]/g, '-').trim();
+    if (!/^:?-{1,}:?$/.test(normalized)) return false;
+    if (/-{2,}/.test(normalized)) hasMultiDashCell = true;
+  }
+  return hasMultiDashCell || (cells.length >= 2 && trimmed.startsWith('|'));
+}
+
+/**
+ * Parses column alignment hints from a Markdown separator row.
+ * `:---` and `---` map to `'start'` so RTL Persian columns remain naturally right-aligned.
+ */
+export function parseMarkdownTableAlignments(
+  separatorLine: string
+): Array<'start' | 'center' | 'right'> {
+  return splitMarkdownTableRow(separatorLine).map((cell) => {
+    const trimmed = cell.replace(/[–—]/g, '-').trim();
+    const startsColon = trimmed.startsWith(':');
+    const endsColon = trimmed.endsWith(':');
+    if (startsColon && endsColon) return 'center';
+    if (!startsColon && endsColon) return 'right';
+    return 'start';
+  });
+}
+
+export function isPipeTableRowCandidate(line: string): boolean {
+  const trimmed = (line || '').trim();
+  if (!trimmed) return false;
+  if (isMarkdownTableSeparatorLine(trimmed)) return false;
+  if (/^(?:```+|~~~+|#{1,6}\s+|>|\$\$|\\\[|\[\[)/.test(trimmed)) return false;
+  if (/^(?:[-*•]\s+|[0-9۰-۹٠-٩]+[.)]\s+)/.test(trimmed)) return false;
+  if (isBoxDrawingLine(line)) return false;
+  return hasUnescapedTablePipe(trimmed);
+}
+
+function isPipeTableRowCompatibleAcrossBlank(line: string, expectedCols: number): boolean {
+  if (!isPipeTableRowCandidate(line)) return false;
+  const trimmed = line.trim();
+  if (trimmed.startsWith('|') || trimmed.endsWith('|')) return true;
+  return expectedCols >= 2 && splitMarkdownTableRow(trimmed).length === expectedCols;
+}
+
+function findNextNonBlankLineIndex(lines: string[], fromIdx: number): number {
+  let idx = fromIdx;
+  while (idx < lines.length && lines[idx].trim() === '') {
+    idx++;
+  }
+  return idx;
+}
+
+function blockEndsWithActiveTable(content: string): boolean {
+  const nonEmpty = content
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  let lastSepIdx = -1;
+  for (let i = nonEmpty.length - 1; i >= 0; i--) {
+    if (isMarkdownTableSeparatorLine(nonEmpty[i])) {
+      lastSepIdx = i;
+      break;
+    }
+  }
+  if (lastSepIdx === -1) return false;
+  for (let k = lastSepIdx + 1; k < nonEmpty.length; k++) {
+    if (!isPipeTableRowCandidate(nonEmpty[k])) return false;
+  }
+  return true;
+}
+
+function isWholeBlockTableRowContinuation(content: string): boolean {
+  const nonEmpty = content
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((l) => isPipeTableRowCandidate(l));
+}
+
+export function shouldJoinTableBlocksWithNewline(
+  prevContent: string,
+  nextContent: string
+): boolean {
+  const prevNonEmpty = prevContent
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const nextNonEmpty = nextContent
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (prevNonEmpty.length === 0 || nextNonEmpty.length === 0) return false;
+
+  const prevLast = prevNonEmpty[prevNonEmpty.length - 1];
+  const nextFirst = nextNonEmpty[0];
+
+  if (isPipeTableRowCandidate(prevLast) && isMarkdownTableSeparatorLine(nextFirst)) {
+    return true;
+  }
+  if (blockEndsWithActiveTable(prevContent) && isWholeBlockTableRowContinuation(nextContent)) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeFlatMarkdownTableLines(lines: string[]): string[] {
+  const out: string[] = [];
+  let inCodeFence = false;
+  let codeFenceMarker = '';
+  let inDisplayMath = false;
+  let inTable = false;
+  let expectedCols = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!inDisplayMath) {
+      const fenceMatch = trimmed.match(/^(```+|~~~+)/);
+      if (fenceMatch) {
+        inTable = false;
+        expectedCols = 0;
+        const marker = fenceMatch[1][0];
+        if (!inCodeFence) {
+          inCodeFence = true;
+          codeFenceMarker = marker;
+        } else if (codeFenceMarker === marker) {
+          inCodeFence = false;
+          codeFenceMarker = '';
+        }
+        out.push(line);
+        continue;
+      }
+    }
+
+    if (inCodeFence) {
+      out.push(line);
+      continue;
+    }
+
+    if (trimmed.startsWith('$$')) {
+      inTable = false;
+      expectedCols = 0;
+      const isSingleLineDisplayMath = trimmed.length > 2 && trimmed.endsWith('$$');
+      if (!isSingleLineDisplayMath) {
+        inDisplayMath = !inDisplayMath;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (inDisplayMath) {
+      out.push(line);
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      inTable = false;
+      expectedCols = 0;
+      const quoteRun: string[] = [line];
+      let scan = i + 1;
+      while (scan < lines.length && lines[scan].trim().startsWith('>')) {
+        quoteRun.push(lines[scan]);
+        scan++;
+      }
+      const stripped = quoteRun.map(stripOneQuotePrefix);
+      const normalizedInner = normalizeFlatMarkdownTableLines(stripped);
+      for (const inner of normalizedInner) {
+        out.push(inner.trim().length === 0 ? '>' : `> ${inner}`);
+      }
+      i = scan - 1;
+      continue;
+    }
+
+    if (trimmed === '') {
+      const nextIdx = findNextNonBlankLineIndex(lines, i + 1);
+      if (nextIdx < lines.length) {
+        const nextLine = lines[nextIdx];
+        // Case 1: Header row separated from its separator row by blank lines
+        if (
+          !inTable &&
+          out.length > 0 &&
+          isPipeTableRowCandidate(out[out.length - 1]) &&
+          isMarkdownTableSeparatorLine(nextLine)
+        ) {
+          i = nextIdx - 1;
+          continue;
+        }
+        // Case 2: Blank line(s) between separator/body row and next body row of the same table
+        if (inTable && isPipeTableRowCompatibleAcrossBlank(nextLine, expectedCols)) {
+          const afterNextIdx = findNextNonBlankLineIndex(lines, nextIdx + 1);
+          const nextStartsNewTable =
+            afterNextIdx < lines.length && isMarkdownTableSeparatorLine(lines[afterNextIdx]);
+          if (!nextStartsNewTable) {
+            i = nextIdx - 1;
+            continue;
+          }
+        }
+      }
+
+      inTable = false;
+      expectedCols = 0;
+      out.push(line);
+      continue;
+    }
+
+    if (isMarkdownTableSeparatorLine(trimmed)) {
+      inTable = true;
+      expectedCols = splitMarkdownTableRow(trimmed).length;
+      out.push(line);
+      continue;
+    }
+
+    if (inTable) {
+      const nextIdx = findNextNonBlankLineIndex(lines, i + 1);
+      const nextIsSeparator = nextIdx < lines.length && isMarkdownTableSeparatorLine(lines[nextIdx]);
+      if (isPipeTableRowCandidate(trimmed) && !nextIsSeparator) {
+        out.push(line);
+      } else {
+        inTable = false;
+        expectedCols = 0;
+        out.push(line);
+      }
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out;
+}
+
+/**
+ * Collapses stray blank lines inside Markdown pipe tables (including inside `>` callout cards)
+ * while preserving separation between distinct consecutive tables and leaving code/math fences untouched.
+ */
+export function normalizeMarkdownTables(rawMarkdown: string): string {
+  const normalized = (rawMarkdown || '').replace(/\r\n/g, '\n');
+  if (!normalized.includes('|')) return normalized;
+  return normalizeFlatMarkdownTableLines(normalized.split('\n')).join('\n');
+}
+
+export function mergeSplitTableBlocks(blocks: TextbookConvertedBlock[]): TextbookConvertedBlock[] {
+  const merged: TextbookConvertedBlock[] = [];
+  let i = 0;
+  while (i < blocks.length) {
+    const cur = blocks[i];
+    if (cur.type !== 'text' || !cur.content?.trim()) {
+      merged.push(cur);
+      i++;
+      continue;
+    }
+
+    const curContent = cur.content.trim();
+    const curLines = curContent
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const curLast = curLines[curLines.length - 1] || '';
+
+    const next = i + 1 < blocks.length ? blocks[i + 1] : undefined;
+    const sameBoxWithNext =
+      Boolean(next && next.type === 'text' && next.content?.trim()) &&
+      (cur.boxId ?? '') === (next?.boxId ?? '');
+
+    const nextFirst = sameBoxWithNext
+      ? (next!.content!
+          .trim()
+          .split('\n')
+          .map((l) => l.trim())
+          .find(Boolean) ?? '')
+      : '';
+
+    const startsSplitHeaderAndSep =
+      sameBoxWithNext &&
+      isPipeTableRowCandidate(curLast) &&
+      isMarkdownTableSeparatorLine(nextFirst);
+
+    const continuesActiveTable = blockEndsWithActiveTable(curContent);
+
+    if (!startsSplitHeaderAndSep && !continuesActiveTable) {
+      merged.push(cur);
+      i++;
+      continue;
+    }
+
+    const parts: string[] = [curContent];
+    let scan = i + 1;
+
+    if (startsSplitHeaderAndSep && next && next.content) {
+      parts.push(next.content.trim());
+      scan = i + 2;
+    }
+
+    while (scan < blocks.length) {
+      const cand = blocks[scan];
+      if (
+        cand.type !== 'text' ||
+        !cand.content?.trim() ||
+        (cand.boxId ?? '') !== (cur.boxId ?? '')
+      ) {
+        break;
+      }
+      const candTrimmed = cand.content.trim();
+      if (!isWholeBlockTableRowContinuation(candTrimmed)) {
+        break;
+      }
+      // Do not absorb a block that is actually the header row of a brand-new table right below
+      const afterCand = scan + 1 < blocks.length ? blocks[scan + 1] : undefined;
+      if (
+        afterCand &&
+        afterCand.type === 'text' &&
+        afterCand.content?.trim() &&
+        (afterCand.boxId ?? '') === (cur.boxId ?? '')
+      ) {
+        const afterFirst =
+          afterCand.content
+            .trim()
+            .split('\n')
+            .map((l) => l.trim())
+            .find(Boolean) ?? '';
+        if (isMarkdownTableSeparatorLine(afterFirst)) {
+          break;
+        }
+      }
+      parts.push(candTrimmed);
+      scan++;
+    }
+
+    if (scan > i + 1) {
+      merged.push({
+        ...cur,
+        content: normalizeMarkdownTables(parts.join('\n')),
+      });
+      i = scan;
+      continue;
+    }
+
+    merged.push(cur);
+    i++;
+  }
+  return merged;
+}
+
 /**
  * Normalizes markdown lines within a single text block:
+ * - Unifies split callout headers and bodies into continuous `>` cards
+ * - Collapses stray blank lines inside Markdown tables
  * - Combines separated bare structural labels (`# فصل ۴` + `## گردش مواد در بدن`,
  *   or `> ## بیشتر بدانید` + `> **عنوان**`) into one unified heading
  * - Enforces universal heading hierarchy (`#` for Chapter/Unit, `##` for Lesson/گفتار, `###` for Activity/Subsection)
  * - Normalizes `ترمینولوژی` -> `واژه‌شناسی` when Persian content is present
  */
 export function normalizeMarkdownHeadingHierarchy(rawMarkdown: string): string {
-  const normalized = (rawMarkdown || '').replace(/\r\n/g, '\n');
+  const normalized = normalizeMarkdownTables(
+    unifySplitMarkdownCallouts((rawMarkdown || '').replace(/\r\n/g, '\n'))
+  );
   if (!normalized.trim()) return normalized;
 
   const lines = normalized.split('\n');
@@ -2619,10 +3589,12 @@ export function normalizeAnalyzedBlocksHeadingHierarchy(
 export function normalizeTextbookHeadingHierarchy(
   blocks: TextbookConvertedBlock[]
 ): TextbookConvertedBlock[] {
-  const step1 = blocks.map((b) =>
-    b.type === 'text' && b.content
-      ? { ...b, content: normalizeMarkdownHeadingHierarchy(b.content) }
-      : b
+  const step1 = mergeSplitTableBlocks(
+    blocks.map((b) =>
+      b.type === 'text' && b.content
+        ? { ...b, content: normalizeMarkdownHeadingHierarchy(b.content) }
+        : b
+    )
   );
 
   const out: TextbookConvertedBlock[] = [];
@@ -2680,6 +3652,59 @@ export function normalizeTextbookHeadingHierarchy(
       }
     }
 
+    if (!cur.boxId) {
+      const curLines = curTrimmed.split('\n');
+      const curIsQuote = curLines.every((l) => l.trim().startsWith('>'));
+      if (curIsQuote) {
+        let accContent = curTrimmed;
+        let scan = i + 1;
+        while (scan < step1.length) {
+          const cand = step1[scan];
+          if (cand.type !== 'text' || !cand.content?.trim() || cand.boxId) break;
+          const accStripped = accContent.split('\n').map(stripOneQuotePrefix);
+          const candTrimmed = cand.content.trim();
+          const candLines = candTrimmed.split('\n');
+          const candIsQuote = candLines.every((l) => l.trim().startsWith('>'));
+
+          if (candIsQuote) {
+            const candStripped = candLines.map(stripOneQuotePrefix);
+            const candFirst = getNonEmptyTrimmedLines(candStripped)[0] || '';
+            const candHasTag = CALLOUT_TAG_LINE_RE.test(candFirst);
+            const canJoinQuote =
+              (isCalloutHeaderOnlyLines(accStripped, false) && !candHasTag) ||
+              (quoteBlockHasCalloutHeader(accStripped) && !quoteBlockStartsIndependentCard(candStripped));
+            if (canJoinQuote) {
+              accContent = normalizeMarkdownHeadingHierarchy(`${accContent}\n>\n${candTrimmed}`);
+              scan++;
+              continue;
+            }
+            break;
+          }
+
+          if (
+            isCalloutHeaderOnlyLines(accStripped, true) &&
+            isMergeableProseContinuationRun(candLines)
+          ) {
+            accContent = normalizeMarkdownHeadingHierarchy(
+              `${accContent}\n>\n${prefixLinesWithQuote(candTrimmed)}`
+            );
+            scan++;
+            continue;
+          }
+          break;
+        }
+
+        if (scan > i + 1) {
+          out.push({
+            ...cur,
+            content: accContent,
+          });
+          i = scan - 1;
+          continue;
+        }
+      }
+    }
+
     out.push(cur);
   }
 
@@ -2692,8 +3717,14 @@ function measureNormalizedProseLength(texts: string[]): number {
   const joined = texts
     .join('\n')
     .replace(/\[\[\s*TB_FIG_\d+\s*\]\]/g, '')
+    .replace(
+      /\[!(?:KEY|NOTE|TIP|TRAP|WARNING|CAUTION|IMPORTANT|EXAMPLE|PROCESS|STEPS|FLOW|VOCAB|TERM|ETYMOLOGY|WORDS|COMPARE|VS|CONTRAST|GOAL|OBJECTIVE|OBJECTIVES|FOCUS|FORMULA|LAW|EQUATION|SUMMARY|TAKEAWAY|ACTIVITY|EXERCISE|DISCUSSION|EXPERIMENT)\]/gi,
+      ''
+    )
+    .replace(/^\s*```(?:diagram|mermaid|ascii|flowchart)?\s*$/gm, '')
+    .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/gm, '')
     .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•]\s+|\d+[.)]\s+)/gm, '')
-    .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`)/g, '')
+    .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`|\$)/g, '')
     .replace(/\s+/g, '');
   return joined.length;
 }
@@ -2796,7 +3827,9 @@ export function restoreTextbookPackageFromFormatFix(
       )
     );
 
-  const normalizedMd = (formattedMarkdown || '').replace(/\r\n/g, '\n').trim();
+  const normalizedMd = normalizeMarkdownTables(
+    unifySplitMarkdownCallouts((formattedMarkdown || '').replace(/\r\n/g, '\n'))
+  ).trim();
   if (!normalizedMd) {
     return buildFallback();
   }
@@ -2838,9 +3871,7 @@ export function restoreTextbookPackageFromFormatFix(
     if (firstNonEmptyIdx !== -1) {
       const tagMatch = strippedLines[firstNonEmptyIdx]
         .trim()
-        .match(
-          /^\[!(KEY|NOTE|TIP|TRAP|WARNING|CAUTION|IMPORTANT|EXAMPLE|PROCESS|STEPS|FLOW|VOCAB|TERM|ETYMOLOGY|WORDS|COMPARE|VS|CONTRAST)\]\s*(.*)$/i
-        );
+        .match(CALLOUT_TAG_LINE_RE);
       if (tagMatch) {
         boxVariant = mapBoxVariantFromTag(tagMatch[1]);
         const rest = (tagMatch[2] || '').trim();
@@ -2868,6 +3899,8 @@ export function restoreTextbookPackageFromFormatFix(
         } else {
           strippedLines[firstNonEmptyIdx] = `### ${defaultLabel} — ${cleanHeadingDecoration(rest)}`;
         }
+      } else {
+        boxVariant = classifyCalloutVariantFromText(joinedInnerRaw);
       }
     }
 
@@ -3063,6 +4096,490 @@ export function restoreTextbookPackageFromFormatFix(
     )
   );
 }
+
+export type HierarchyRailTier = 'h2' | 'h3' | 'h4';
+
+export interface TextbookBlockHierarchyScope {
+  activeTiers: HierarchyRailTier[];
+  isQuizSection: boolean;
+}
+
+export function detectStandaloneBlockHeading(
+  rawContent: string
+): { level: number; text: string } | null {
+  const trimmed = (rawContent || '').trim();
+  if (!trimmed || trimmed.includes('\n')) return null;
+  const explicit = trimmed.match(/^(#{1,6})\s+(.+)$/);
+  if (explicit) {
+    return { level: explicit[1].length, text: explicit[2].trim() };
+  }
+  if (
+    trimmed.length <= 130 &&
+    !/[.!?؟؛:]$/.test(trimmed) &&
+    !trimmed.startsWith('>') &&
+    !/^(?:[-*•]\s|[0-9۰-۹٠-٩]+[.)]\s)/.test(trimmed)
+  ) {
+    const parsed = splitHeadingLabelAndTitle(trimmed);
+    if (parsed.tierHint === 1 && parsed.label && parsed.title) {
+      return { level: 1, text: trimmed };
+    }
+    if (parsed.tierHint === 2 && parsed.label && parsed.title) {
+      const isNumericLabel = /^[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+$/.test(parsed.label);
+      const startsWithUnitOrRange =
+        /^(?:تا|و|یا|to|V|A|mA|W|Hz|MHz|GHz|Ω|ولت|آمپر|وات|اهم|هرتز)\b/i.test(
+          parsed.title
+        );
+      if (!isNumericLabel || !startsWithUnitOrRange) {
+        return { level: 2, text: trimmed };
+      }
+    }
+  }
+  return null;
+}
+
+export interface HeadingHierarchyMeta {
+  level: 1 | 2 | 3 | 4;
+  variant: HeadingVariant;
+}
+
+export function classifyTextBlockHeadingMeta(rawContent: string): HeadingHierarchyMeta | null {
+  const heading = detectStandaloneBlockHeading(rawContent);
+  if (!heading) return null;
+  const clampedLevel = (
+    heading.level <= 1 ? 1 : heading.level === 2 ? 2 : heading.level === 3 ? 3 : 4
+  ) as 1 | 2 | 3 | 4;
+  return {
+    level: clampedLevel,
+    variant: classifyHeadingVariant(heading.level, heading.text),
+  };
+}
+
+export type HierarchyTreeNode<T> =
+  | {
+      kind: 'leaf';
+      item: T;
+      index: number;
+    }
+  | {
+      kind: 'group';
+      level: 2 | 3 | 4;
+      headingVariant: HeadingVariant;
+      headingItem: T;
+      headingIndex: number;
+      children: HierarchyTreeNode<T>[];
+    };
+
+/**
+ * Organizes sequential blocks or segments into a true nested section/subsection tree
+ * (`##` -> `###` -> `####`) so vertical hierarchy lines are rendered as continuous,
+ * unbroken stems emerging directly from each heading's anchor shape.
+ */
+export function buildHierarchyTree<T>(
+  items: T[],
+  getHeadingMeta: (item: T) => HeadingHierarchyMeta | null
+): HierarchyTreeNode<T>[] {
+  const roots: HierarchyTreeNode<T>[] = [];
+  let h2Group: Extract<HierarchyTreeNode<T>, { kind: 'group' }> | null = null;
+  let h3Group: Extract<HierarchyTreeNode<T>, { kind: 'group' }> | null = null;
+  let h4Group: Extract<HierarchyTreeNode<T>, { kind: 'group' }> | null = null;
+
+  const appendNode = (node: HierarchyTreeNode<T>) => {
+    const parent = h4Group ?? h3Group ?? h2Group;
+    if (parent) {
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  };
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const meta = getHeadingMeta(item);
+    if (!meta) {
+      appendNode({ kind: 'leaf', item, index: idx });
+      continue;
+    }
+
+    if (meta.level === 1) {
+      h4Group = null;
+      h3Group = null;
+      h2Group = null;
+      roots.push({ kind: 'leaf', item, index: idx });
+      continue;
+    }
+
+    if (meta.level === 2) {
+      h4Group = null;
+      h3Group = null;
+      h2Group = {
+        kind: 'group',
+        level: 2,
+        headingVariant: meta.variant,
+        headingItem: item,
+        headingIndex: idx,
+        children: [],
+      };
+      roots.push(h2Group);
+      continue;
+    }
+
+    if (meta.level === 3) {
+      h4Group = null;
+      h3Group = null;
+      const nextH3: Extract<HierarchyTreeNode<T>, { kind: 'group' }> = {
+        kind: 'group',
+        level: 3,
+        headingVariant: meta.variant,
+        headingItem: item,
+        headingIndex: idx,
+        children: [],
+      };
+      appendNode(nextH3);
+      h3Group = nextH3;
+      continue;
+    }
+
+    // meta.level === 4
+    h4Group = null;
+    const nextH4: Extract<HierarchyTreeNode<T>, { kind: 'group' }> = {
+      kind: 'group',
+      level: 4,
+      headingVariant: meta.variant,
+      headingItem: item,
+      headingIndex: idx,
+      children: [],
+    };
+    appendNode(nextH4);
+    h4Group = nextH4;
+  }
+
+  return roots;
+}
+
+/**
+ * Tracks active chapter/section/subsection hierarchy across committed textbook blocks
+ * so vertical coding-style indent guide rails align consistently along the document edge
+ * (right edge for RTL Persian, left edge for LTR English).
+ */
+export function computeTextbookBlockHierarchy(
+  blocks: TextbookConvertedBlock[]
+): TextbookBlockHierarchyScope[] {
+  const scopes: TextbookBlockHierarchyScope[] = [];
+  let hasH2 = false;
+  let hasH3 = false;
+  let hasH4 = false;
+  let isQuizSection = false;
+
+  for (const block of blocks) {
+    if (block.type === 'text' && !block.boxId) {
+      const heading = detectStandaloneBlockHeading(block.content || '');
+      if (heading) {
+        if (heading.level === 1) {
+          hasH2 = false;
+          hasH3 = false;
+          hasH4 = false;
+          isQuizSection = false;
+          scopes.push({ activeTiers: [], isQuizSection: false });
+          continue;
+        }
+        if (heading.level === 2) {
+          hasH2 = true;
+          hasH3 = false;
+          hasH4 = false;
+          isQuizSection = classifyHeadingVariant(2, heading.text) === 'quiz';
+          scopes.push({ activeTiers: [], isQuizSection });
+          continue;
+        }
+        if (heading.level === 3) {
+          hasH3 = true;
+          hasH4 = false;
+          scopes.push({
+            activeTiers: hasH2 ? ['h2'] : [],
+            isQuizSection,
+          });
+          continue;
+        }
+        hasH4 = true;
+        const tiersForH4: HierarchyRailTier[] = [];
+        if (hasH2) tiersForH4.push('h2');
+        if (hasH3) tiersForH4.push('h3');
+        scopes.push({ activeTiers: tiersForH4, isQuizSection });
+        continue;
+      }
+
+      // Multi-line block containing a heading resets or updates trailing scope cleanly
+      const lines = (block.content || '').split('\n');
+      let firstNonEmptyHeading: { level: number; text: string } | null = null;
+      for (const l of lines) {
+        const hm = l.trim().match(/^(#{1,6})\s+(.+)$/);
+        if (hm) {
+          firstNonEmptyHeading = { level: hm[1].length, text: hm[2].trim() };
+          break;
+        }
+        if (l.trim()) break;
+      }
+
+      const activeTiers: HierarchyRailTier[] = [];
+      if (!firstNonEmptyHeading) {
+        if (hasH2) activeTiers.push('h2');
+        if (hasH3) activeTiers.push('h3');
+        if (hasH4) activeTiers.push('h4');
+      } else if (firstNonEmptyHeading.level === 2) {
+        isQuizSection = classifyHeadingVariant(2, firstNonEmptyHeading.text) === 'quiz';
+      } else if (firstNonEmptyHeading.level === 3 && hasH2) {
+        activeTiers.push('h2');
+      } else if (firstNonEmptyHeading.level >= 4) {
+        if (hasH2) activeTiers.push('h2');
+        if (hasH3) activeTiers.push('h3');
+      }
+
+      scopes.push({ activeTiers, isQuizSection });
+
+      for (const l of lines) {
+        const hm = l.trim().match(/^(#{1,6})\s+(.+)$/);
+        if (!hm) continue;
+        const lvl = hm[1].length;
+        if (lvl === 1) {
+          hasH2 = false;
+          hasH3 = false;
+          hasH4 = false;
+          isQuizSection = false;
+        } else if (lvl === 2) {
+          hasH2 = true;
+          hasH3 = false;
+          hasH4 = false;
+          isQuizSection = classifyHeadingVariant(2, hm[2].trim()) === 'quiz';
+        } else if (lvl === 3) {
+          hasH3 = true;
+          hasH4 = false;
+        } else {
+          hasH4 = true;
+        }
+      }
+      continue;
+    }
+
+    const activeTiers: HierarchyRailTier[] = [];
+    if (hasH2) activeTiers.push('h2');
+    if (hasH3) activeTiers.push('h3');
+    if (hasH4) activeTiers.push('h4');
+    scopes.push({ activeTiers, isQuizSection });
+  }
+
+  return scopes;
+}
+
+export interface KeyboardEditTransform {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
+}
+
+const INDENT_UNIT = '    ';
+
+function incrementListMarker(rawMarker: string): string {
+  const persianDigits = '۰۱۲۳۴۵۶۷۸۹';
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const asciiStr = rawMarker
+    .replace(/[۰-۹]/g, (d) => String(persianDigits.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)));
+  const num = Number.parseInt(asciiStr, 10);
+  if (!Number.isFinite(num)) return rawMarker;
+  const nextAscii = String(num + 1);
+  if (/[۰-۹]/.test(rawMarker)) {
+    return nextAscii.replace(/\d/g, (d) => persianDigits[Number(d)]);
+  }
+  if (/[٠-٩]/.test(rawMarker)) {
+    return nextAscii.replace(/\d/g, (d) => arabicDigits[Number(d)]);
+  }
+  return nextAscii;
+}
+
+/**
+ * Handles Tab / Shift+Tab inside textbook editors:
+ * - On Markdown heading lines (# .. ####), Tab steps deeper (# -> ## -> ### -> ####)
+ *   and Shift+Tab promotes back toward #.
+ * - On sub-text, list items, blockquotes, or blank lines, Tab indents 4 spaces into the
+ *   next hierarchical child tier in order, and Shift+Tab outdents one tier.
+ */
+export function applyHierarchyTabKey(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  shiftKey: boolean
+): KeyboardEditTransform {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+  const lineEndRaw = text.indexOf('\n', selEnd);
+  const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
+  const segment = text.slice(lineStart, lineEnd);
+  const lines = segment.split('\n');
+
+  if (lines.length === 1) {
+    const line = lines[0];
+    const headingMatch = line.match(/^(#{1,6})(\s+.*)$/);
+    if (headingMatch) {
+      const curHashes = headingMatch[1];
+      if (!shiftKey && curHashes.length < 4) {
+        const nextLine = `#${curHashes}${headingMatch[2]}`;
+        return {
+          value: text.slice(0, lineStart) + nextLine + text.slice(lineEnd),
+          selectionStart: selStart + 1,
+          selectionEnd: selEnd + 1,
+        };
+      }
+      if (shiftKey && curHashes.length > 1) {
+        const nextLine = `${curHashes.slice(1)}${headingMatch[2]}`;
+        return {
+          value: text.slice(0, lineStart) + nextLine + text.slice(lineEnd),
+          selectionStart: Math.max(lineStart, selStart - 1),
+          selectionEnd: Math.max(lineStart, selEnd - 1),
+        };
+      }
+    }
+  }
+
+  let nextSelStart = selStart;
+  let nextSelEnd = selEnd;
+  let offset = lineStart;
+  const nextLines = lines.map((line, idx) => {
+    const curLineStart = offset;
+    offset += line.length + 1;
+    if (!shiftKey) {
+      if (idx === 0) {
+        nextSelStart = selStart + INDENT_UNIT.length;
+      }
+      nextSelEnd += INDENT_UNIT.length;
+      return `${INDENT_UNIT}${line}`;
+    }
+
+    const removableMatch = line.match(/^(?:\t| {1,4})/);
+    const removeLen = removableMatch ? removableMatch[0].length : 0;
+    if (removeLen === 0) return line;
+    if (idx === 0) {
+      const distFromStart = Math.max(0, selStart - curLineStart);
+      nextSelStart = curLineStart + Math.max(0, distFromStart - removeLen);
+    }
+    nextSelEnd = Math.max(nextSelStart, nextSelEnd - removeLen);
+    return line.slice(removeLen);
+  });
+
+  const replaced = nextLines.join('\n');
+  return {
+    value: text.slice(0, lineStart) + replaced + text.slice(lineEnd),
+    selectionStart: nextSelStart,
+    selectionEnd: nextSelEnd,
+  };
+}
+
+/**
+ * Handles Enter / Double-Enter hierarchy navigation in textbook editors:
+ * - First Enter inside an indented sub-text line, list item, or blockquote continues
+ *   that same hierarchy level smoothly.
+ * - Pressing Enter again on an empty indented/list/quote continuation line ("double enter")
+ *   breaks out of the previous hierarchy tier cleanly back toward parent/root level.
+ */
+export function applyHierarchyEnterKey(
+  text: string,
+  selStart: number,
+  selEnd: number
+): KeyboardEditTransform | null {
+  if (selStart !== selEnd) return null;
+
+  const lineStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+  const lineEndRaw = text.indexOf('\n', selEnd);
+  const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
+  const fullLine = text.slice(lineStart, lineEnd);
+  const beforeCursorOnLine = text.slice(lineStart, selStart);
+
+  // Empty continuation line + cursor at end -> DOUBLE ENTER breaks out of previous hierarchy
+  if (selStart === lineEnd) {
+    // Empty blockquote line `>` or `> `
+    if (/^\s*>\s*$/.test(fullLine)) {
+      const prevHasBreak = lineStart === 0 || (lineStart >= 2 && text.slice(lineStart - 2, lineStart) === '\n\n');
+      const replacement = prevHasBreak ? '' : '\n';
+      const nextVal = text.slice(0, lineStart) + replacement + text.slice(lineEnd);
+      const nextCaret = lineStart + replacement.length;
+      return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+    }
+
+    // Empty list item marker `- `, `* `, `• `, `1. `, `۱) ` (possibly indented)
+    const emptyListMatch = fullLine.match(/^([ \t]*)(?:[-*•]|[0-9۰-۹٠-٩]+[.)])\s*$/);
+    if (emptyListMatch) {
+      const indent = emptyListMatch[1].replace(/\t/g, INDENT_UNIT);
+      if (indent.length >= 4) {
+        const reducedIndent = indent.slice(0, Math.max(0, indent.length - 4));
+        const nextVal = text.slice(0, lineStart) + reducedIndent + text.slice(lineEnd);
+        const nextCaret = lineStart + reducedIndent.length;
+        return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+      }
+      const prevHasBreak = lineStart === 0 || (lineStart >= 2 && text.slice(lineStart - 2, lineStart) === '\n\n');
+      const replacement = prevHasBreak ? '' : '\n';
+      const nextVal = text.slice(0, lineStart) + replacement + text.slice(lineEnd);
+      const nextCaret = lineStart + replacement.length;
+      return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+    }
+
+    // Empty whitespace-only indented sub-text line (`    ` or `        `)
+    const emptyIndentMatch = fullLine.match(/^([ \t]+)$/);
+    if (emptyIndentMatch) {
+      const normalizedIndent = emptyIndentMatch[1].replace(/\t/g, INDENT_UNIT);
+      if (normalizedIndent.length > 4) {
+        const nextIndent = normalizedIndent.slice(0, normalizedIndent.length - 4);
+        const nextVal = text.slice(0, lineStart) + nextIndent + text.slice(lineEnd);
+        const nextCaret = lineStart + nextIndent.length;
+        return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+      }
+      const prevHasBreak = lineStart === 0 || (lineStart >= 2 && text.slice(lineStart - 2, lineStart) === '\n\n');
+      const replacement = prevHasBreak ? '' : '\n';
+      const nextVal = text.slice(0, lineStart) + replacement + text.slice(lineEnd);
+      const nextCaret = lineStart + replacement.length;
+      return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+    }
+  }
+
+  // Non-empty line: continue current hierarchy prefix cleanly
+  const afterCursorOnLine = text.slice(selStart, lineEnd);
+
+  const quoteMatch = beforeCursorOnLine.match(/^(\s*>\s?)(.+)$/);
+  if (quoteMatch) {
+    const prefix = quoteMatch[1];
+    const insert = `\n${prefix}`;
+    const nextVal = text.slice(0, selStart) + insert + text.slice(selEnd);
+    const nextCaret = selStart + insert.length;
+    return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+  }
+
+  const orderedListMatch = beforeCursorOnLine.match(/^([ \t]*)([0-9۰-۹٠-٩]+)([.)])(\s+)(.+)$/);
+  if (orderedListMatch && !afterCursorOnLine.includes('\n')) {
+    const [, indent, rawNum, punct, gap] = orderedListMatch;
+    const nextNum = incrementListMarker(rawNum);
+    const insert = `\n${indent}${nextNum}${punct}${gap}`;
+    const nextVal = text.slice(0, selStart) + insert + text.slice(selEnd);
+    const nextCaret = selStart + insert.length;
+    return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+  }
+
+  const unorderedListMatch = beforeCursorOnLine.match(/^([ \t]*)([-*•])(\s+)(.+)$/);
+  if (unorderedListMatch && !afterCursorOnLine.includes('\n')) {
+    const [, indent, bullet, gap] = unorderedListMatch;
+    const insert = `\n${indent}${bullet}${gap}`;
+    const nextVal = text.slice(0, selStart) + insert + text.slice(selEnd);
+    const nextCaret = selStart + insert.length;
+    return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+  }
+
+  const indentedSubtextMatch = beforeCursorOnLine.match(/^((?: {2,}|\t)+)\S/);
+  if (indentedSubtextMatch) {
+    const indent = indentedSubtextMatch[1];
+    const insert = `\n${indent}`;
+    const nextVal = text.slice(0, selStart) + insert + text.slice(selEnd);
+    const nextCaret = selStart + insert.length;
+    return { value: nextVal, selectionStart: nextCaret, selectionEnd: nextCaret };
+  }
+
+  return null;
+}
+
 
 
 

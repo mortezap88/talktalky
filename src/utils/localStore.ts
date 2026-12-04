@@ -19,7 +19,7 @@ const IDB_STORE = 'workspace';
 const IDB_KEY = 'state';
 const LS_FALLBACK_KEY = 'talk_study_workspace_v1';
 
-export const DEFAULT_STT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_STT_MODEL = 'gemini-3.5-transcribe';
 
 export interface WorkspaceStorageBackend {
   load(): Promise<PersistedWorkspace | null>;

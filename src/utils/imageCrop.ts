@@ -2,6 +2,7 @@ import type { TextbookConvertedBlock, TextbookFigure } from '../types/talk';
 import { normalizeTextbookFigureCodes, normalizeTextbookImageCode } from './textbookImages';
 
 import { GEMINI_NATIVE_RASTER_MIMES, normalizeImageMimeType } from './docExtractor';
+import { shouldJoinTableBlocksWithNewline } from './textbookLayout';
 
 /**
  * Downscales overly huge photos (>2200px) and transcodes any non-Gemini-native
@@ -215,7 +216,11 @@ export function mergeContinuousTextbookBlocks(
           /\$\$/.test(text.split('\n')[0] || '') ||
           /^[A-Z0-9\u0600-\u06FF].*:\s/.test(text.split('\n')[0] || '');
 
-        const separator = !endsComplete && !startsStructural ? ' ' : '\n\n';
+        const separator = shouldJoinTableBlocksWithNewline(prevTrimmed, text)
+          ? '\n'
+          : !endsComplete && !startsStructural
+            ? ' '
+            : '\n\n';
         prev.content = `${prevTrimmed}${separator}${text}`;
         continue;
       }

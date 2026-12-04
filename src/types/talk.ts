@@ -75,6 +75,20 @@ export interface TextbookFigure {
 
 export type TextbookFigureAlign = 'left' | 'center' | 'right' | 'full';
 
+export type TextbookBoxVariant =
+  | 'quote'
+  | 'key'
+  | 'vocab'
+  | 'example'
+  | 'trap'
+  | 'process'
+  | 'compare'
+  | 'tip'
+  | 'goal'
+  | 'formula'
+  | 'summary'
+  | 'activity';
+
 export interface TextbookConvertedBlock {
   id: string;
   type: 'text' | 'figure';
@@ -86,7 +100,7 @@ export interface TextbookConvertedBlock {
   align?: TextbookFigureAlign;
   widthPct?: number;
   boxId?: string;
-  boxVariant?: 'quote' | 'key' | 'vocab' | 'example' | 'trap' | 'process' | 'compare';
+  boxVariant?: TextbookBoxVariant;
 }
 
 export interface TextbookData {

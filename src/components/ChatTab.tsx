@@ -6,15 +6,20 @@ import {
   useState,
   type ClipboardEvent,
   type DragEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
+  Copy,
   FileText,
   Image as ImageIcon,
   Loader2,
   Mic,
   Paperclip,
+  RotateCw,
   Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
@@ -31,8 +36,13 @@ import {
   splitAssistantMessageByQa,
   type ParsedQaSuggestion,
 } from '../utils/qaParser';
-import { computeComposerLayout } from '../utils/formatters';
-import { SilenceAudioChunker } from '../utils/voiceChunker';
+import { computeComposerLayout, createId } from '../utils/formatters';
+import { encodeCompressedAudio, SilenceAudioChunker } from '../utils/voiceChunker';
+import {
+  formatVoiceDurationShort,
+  pendingVoiceStore,
+  type PendingVoiceRecording,
+} from '../utils/pendingVoiceStore';
 import { isRedoShortcut, isUndoShortcut } from '../utils/undoHistory';
 import { RichInlineText, RichMessage } from './RichMessage';
 import { ChatWaitingHero } from './ChatWaitingStage';
@@ -42,6 +52,26 @@ import {
   detectIsTouchViewport,
   getStopRecordingPrompt,
 } from '../utils/voiceWave';
+import { checkInternetForRecording } from '../utils/networkCheck';
+import { clampContextMenuPosition } from '../utils/chatDeletion';
+
+type ChatContextTarget =
+  | { kind: 'message'; messageId: string; selectedText: string }
+  | {
+      kind: 'messageAttachment';
+      messageId: string;
+      attachmentId: string;
+      attachmentKind: 'image' | 'file';
+      canDeleteOnlyAttachment: boolean;
+    }
+  | { kind: 'pendingAttachment'; attachmentId: string; attachmentKind: 'image' | 'file' }
+  | { kind: 'failedVoice'; voiceId: string };
+
+interface ChatContextMenuState {
+  clientX: number;
+  clientY: number;
+  target: ChatContextTarget;
+}
 
 interface ChatTabProps {
   chatId: string;
@@ -65,9 +95,15 @@ interface ChatTabProps {
   onSendMessage: (
     text: string,
     attachments: ChatAttachment[],
-    useWebSearch: boolean
+    useWebSearch: boolean,
+    onDispatched?: () => void
   ) => Promise<void>;
   onCancelStream: () => void;
+  onDeleteMessage: (messageId: string) => void | Promise<void>;
+  onDeleteMessageAttachment: (
+    messageId: string,
+    attachmentId: string
+  ) => void | Promise<void>;
   onToggleSuggestedQa: (suggestion: ParsedQaSuggestion, checked: boolean) => void;
   onTranscribeAudio: (blob: Blob, previousTranscript?: string) => Promise<string>;
 }
@@ -93,17 +129,30 @@ export function ChatTab({
   onClearWebSearch,
   onSendMessage,
   onCancelStream,
+  onDeleteMessage,
+  onDeleteMessageAttachment,
   onToggleSuggestedQa,
   onTranscribeAudio,
 }: ChatTabProps) {
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
   const [previewTextDoc, setPreviewTextDoc] = useState<{ name: string; content: string } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ChatContextMenuState | null>(null);
+  const [contextMenuCoords, setContextMenuCoords] = useState<{ left: number; top: number } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isCheckingInternet, setIsCheckingInternet] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
+  const [failedVoices, setFailedVoices] = useState<PendingVoiceRecording[]>([]);
+  const [retryingVoiceId, setRetryingVoiceId] = useState<string | null>(null);
+  const [retryingProgress, setRetryingProgress] = useState<{
+    voiceId: string;
+    current: number;
+    total: number;
+  } | null>(null);
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [botExitDir, setBotExitDir] = useState<1 | -1>(() =>
@@ -123,6 +172,11 @@ export function ChatTab({
     stop: (abort?: boolean) => Promise<void>;
   } | null>(null);
   const voiceSessionCounterRef = useRef(0);
+  const activeRecordingIdsRef = useRef<Set<string>>(new Set());
+  const isStartingMicRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const chatIdRef = useRef(chatId);
+  chatIdRef.current = chatId;
   const pendingTranscriptionsRef = useRef(0);
   const latestInputRef = useRef(input);
   latestInputRef.current = input;
@@ -143,6 +197,20 @@ export function ChatTab({
   const onClearWebSearchRef = useRef(onClearWebSearch);
   onClearWebSearchRef.current = onClearWebSearch;
 
+  const refreshFailedVoicesForChat = async (targetChatId: string) => {
+    try {
+      const recovered = await pendingVoiceStore.loadRecoverableForChat(
+        targetChatId,
+        activeRecordingIdsRef.current
+      );
+      if (chatIdRef.current === targetChatId) {
+        setFailedVoices(recovered);
+      }
+    } catch {
+      // ignore IndexedDB read errors in restricted environments
+    }
+  };
+
   // On switching chats: leave empty chats unfocused so the bot greets first until user activates the box
   useEffect(() => {
     if (hasMessagesRef.current) {
@@ -153,6 +221,9 @@ export function ChatTab({
     }
     setShowJumpBottom(false);
     setMicError(null);
+    setFailedVoices([]);
+    setRetryingVoiceId(null);
+    void refreshFailedVoicesForChat(chatId);
     return () => {
       voiceSessionCounterRef.current++;
       pendingTranscriptionsRef.current = 0;
@@ -165,6 +236,14 @@ export function ChatTab({
       }
     };
   }, [chatId]);
+
+  useEffect(() => {
+    if (!micError) return;
+    const timer = window.setTimeout(() => {
+      setMicError(null);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [micError]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -181,34 +260,118 @@ export function ChatTab({
     };
   }, []);
 
-  // Auto-grow composer vertically on input changes and keep scrollbar hidden until max height
+  // Auto-grow composer vertically on input changes and keep scrollbar hidden until max height;
+  // lock to single-line height while recording/finalizing so the glass-tank animation never stretches.
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (isRecording || isTranscribing) {
+      el.style.height = '32px';
+      el.style.overflowY = 'hidden';
+      return;
+    }
     const borderHeight = el.offsetHeight - el.clientHeight;
     el.style.height = '32px';
     const { heightPx, overflowY } = computeComposerLayout(el.scrollHeight, borderHeight, 32, 180);
     el.style.height = `${heightPx}px`;
     el.style.overflowY = overflowY;
-  }, [input, chatId, isRecording]);
+  }, [input, chatId, isRecording, isTranscribing]);
 
-  // Close lightbox or text preview on Escape
+  // Close lightbox or text preview on Escape, or stop active voice recording
   useEffect(() => {
-    if (!lightboxImage && !previewTextDoc) return;
+    setContextMenu(null);
+    setContextMenuCoords(null);
+  }, [chatId]);
+
+  useEffect(() => {
+    if (!lightboxImage && !previewTextDoc && !isRecording && !contextMenu) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
+        if (isRecording) {
+          setIsRecording(false);
+          const capture = voiceCaptureRef.current;
+          voiceCaptureRef.current = null;
+          if (capture) {
+            void capture.stop(false);
+          }
+          return;
+        }
         setLightboxImage(null);
         setPreviewTextDoc(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxImage, previewTextDoc]);
+  }, [lightboxImage, previewTextDoc, isRecording, contextMenu]);
+
+  useEffect(() => {
+    if (!contextMenu) {
+      setContextMenuCoords(null);
+      return;
+    }
+    const handleDismiss = (e: Event) => {
+      if (
+        e.target instanceof Node &&
+        contextMenuRef.current?.contains(e.target)
+      ) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const handleViewportChange = () => setContextMenu(null);
+    window.addEventListener('pointerdown', handleDismiss, true);
+    window.addEventListener('resize', handleViewportChange);
+    return () => {
+      window.removeEventListener('pointerdown', handleDismiss, true);
+      window.removeEventListener('resize', handleViewportChange);
+    };
+  }, [contextMenu]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu || typeof window === 'undefined') return;
+    const el = contextMenuRef.current;
+    const width = el ? el.offsetWidth : 156;
+    const height = el ? el.offsetHeight : 44;
+    setContextMenuCoords(
+      clampContextMenuPosition(
+        contextMenu.clientX,
+        contextMenu.clientY,
+        width,
+        height,
+        window.innerWidth,
+        window.innerHeight
+      )
+    );
+  }, [contextMenu]);
+
+  const openChatContextMenu = (
+    e: ReactMouseEvent<HTMLElement>,
+    target: ChatContextTarget
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      target,
+    });
+  };
 
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior });
+  };
+
+  const syncJumpBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJumpBottom(distance > 140);
   };
 
   useEffect(() => {
@@ -218,13 +381,30 @@ export function ChatTab({
     if (distanceFromBottom < 180) {
       el.scrollTop = el.scrollHeight;
     }
+    syncJumpBottom();
   }, [messages.length, streamingText]);
 
-  const handleScroll = () => {
+  useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowJumpBottom(distance > 140);
+    const onResize = () => syncJumpBottom();
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onResize);
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      ro?.disconnect();
+    };
+  }, [chatId]);
+
+  const handleScroll = () => {
+    if (contextMenu) setContextMenu(null);
+    syncJumpBottom();
   };
 
   const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -274,6 +454,7 @@ export function ChatTab({
       }
       return;
     }
+    if (isStartingMicRef.current || isTranscribing || isCheckingInternet) return;
 
     const AudioCtx =
       window.AudioContext ||
@@ -284,7 +465,27 @@ export function ChatTab({
       return;
     }
 
+    isStartingMicRef.current = true;
+    const requestedChatId = chatId;
     try {
+      setIsCheckingInternet(true);
+      let netCheck;
+      try {
+        netCheck = await checkInternetForRecording();
+      } finally {
+        setIsCheckingInternet(false);
+      }
+      if (chatIdRef.current !== requestedChatId) {
+        return;
+      }
+      if (!netCheck.online) {
+        setMicError(
+          netCheck.error ||
+            'No internet connection detected. Connect to the internet before recording.'
+        );
+        return;
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -292,6 +493,10 @@ export function ChatTab({
           autoGainControl: true,
         },
       });
+      if (chatIdRef.current !== requestedChatId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const audioCtx = new AudioCtx();
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
@@ -299,21 +504,30 @@ export function ChatTab({
 
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 128;
-      analyser.smoothingTimeConstant = 0.78;
+      analyser.fftSize = 512;
       source.connect(analyser);
 
-      const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+      const processor = audioCtx.createScriptProcessor(2048, 2, 1);
       const silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
 
       const sessionId = ++voiceSessionCounterRef.current;
+      const captureChatId = chatId;
+      const recordingId = createId('voice');
+      const initialDraftAtStart = latestInputRef.current.trim();
+      activeRecordingIdsRef.current.add(recordingId);
       pendingTranscriptionsRef.current = 0;
-      const chunkQueue: Blob[] = [];
+      const chunkQueue: Array<Promise<{ seq: number; blob: Blob }>> = [];
+      let chunkSeq = 0;
+      let dispatchedChunkCount = 0;
       let isProcessingQueue = false;
+      let bufferedTranscript = '';
       let anyTranscriptEmitted = false;
+      let anyChunkFailed = false;
+      let lastFailureError = '';
       let recordingEnded = false;
       let recordingAborted = false;
+      let mixBuffer = new Float32Array(2048);
 
       const focusComposerAtEnd = () => {
         const tryFocus = (attemptsLeft: number) => {
@@ -331,25 +545,172 @@ export function ChatTab({
         tryFocus(2);
       };
 
-      const finishVoiceSession = () => {
-        setIsTranscribing(false);
-        if (!anyTranscriptEmitted) {
-          setMicError((prev) => prev || 'No speech was detected in the recording.');
-          focusComposerAtEnd();
+      const finishVoiceSession = async () => {
+        try {
+          if (anyChunkFailed && !recordingAborted && sessionId === voiceSessionCounterRef.current) {
+            setIsTranscribing(true);
+            void pendingVoiceStore.setStatus(recordingId, 'transcribing').catch(() => {});
+            const netCheck = await checkInternetForRecording().catch(() => ({ online: false }));
+            const latestSaved = await pendingVoiceStore.getRecording(recordingId).catch(() => null);
+            if (
+              netCheck.online &&
+              latestSaved &&
+              !recordingAborted &&
+              sessionId === voiceSessionCounterRef.current
+            ) {
+              const ordered = [...latestSaved.chunks].sort((a, b) => a.seq - b.seq);
+              let recoveredText = '';
+              let recoveryFailed = false;
+              for (const chunk of ordered) {
+                if (recordingAborted || sessionId !== voiceSessionCounterRef.current) {
+                  recoveryFailed = true;
+                  break;
+                }
+                const existing = chunk.transcript?.trim() ?? '';
+                if (
+                  chunk.transcript !== undefined &&
+                  (existing.length > 0 || !chunk.blob || chunk.blob.size === 0)
+                ) {
+                  if (existing) {
+                    recoveredText = recoveredText ? `${recoveredText} ${existing}` : existing;
+                  }
+                  continue;
+                }
+                if (!chunk.blob || chunk.blob.size === 0) continue;
+                const priorCtx = [latestInputRef.current.trim(), recoveredText].filter(Boolean).join(' ');
+                try {
+                  const resText = await onTranscribeAudio(chunk.blob, priorCtx || undefined);
+                  const cleanText = (resText || '').trim();
+                  await pendingVoiceStore
+                    .markChunkTranscribed(recordingId, chunk.seq, cleanText)
+                    .catch(() => {});
+                  if (cleanText) {
+                    anyTranscriptEmitted = true;
+                    recoveredText = recoveredText ? `${recoveredText} ${cleanText}` : cleanText;
+                  }
+                } catch (recErr) {
+                  recoveryFailed = true;
+                  lastFailureError =
+                    (recErr as Error)?.message ||
+                    lastFailureError ||
+                    'Voice transcription failed. Tap Resend voice to retry.';
+                  await pendingVoiceStore
+                    .markChunkFailed(recordingId, chunk.seq, lastFailureError)
+                    .catch(() => {});
+                  break;
+                }
+              }
+              if (!recoveryFailed) {
+                anyChunkFailed = false;
+                bufferedTranscript = recoveredText;
+                lastFailureError = '';
+              }
+            }
+          }
+        } finally {
+          activeRecordingIdsRef.current.delete(recordingId);
+          setIsTranscribing(false);
+        }
+
+        if (recordingAborted || sessionId !== voiceSessionCounterRef.current) {
           return;
         }
-        const finalText = latestInputRef.current.trim();
-        if (finalText && !isStreamingRef.current) {
-          setMicError(null);
-          const atts = [...attachmentsRef.current];
-          const useSearch = webSearchArmedRef.current;
-          latestInputRef.current = '';
-          onChangeInputRef.current('');
-          onClearAttachmentsRef.current();
-          onClearWebSearchRef.current();
-          void onSendMessageRef.current(finalText, atts, useSearch);
-        } else {
-          focusComposerAtEnd();
+
+        if (anyChunkFailed) {
+          const failureMsg = lastFailureError || 'Voice transcription failed. Tap Resend voice to retry.';
+          const saved = await pendingVoiceStore
+            .setStatus(recordingId, 'failed', failureMsg)
+            .catch(() => null);
+          if (chatIdRef.current === captureChatId) {
+            setMicError(null);
+            if (saved) {
+              setFailedVoices((prev) => [...prev.filter((v) => v.id !== recordingId), saved]);
+            } else {
+              void refreshFailedVoicesForChat(captureChatId);
+            }
+            focusComposerAtEnd();
+          }
+          return;
+        }
+
+        const spoken = bufferedTranscript.trim();
+        if (!anyTranscriptEmitted || !spoken) {
+          if (dispatchedChunkCount > 0) {
+            const emptyMsg =
+              lastFailureError ||
+              'Could not transcribe speech from this recording. Tap Resend voice to try again.';
+            const saved = await pendingVoiceStore
+              .setStatus(recordingId, 'failed', emptyMsg)
+              .catch(() => null);
+            if (chatIdRef.current === captureChatId) {
+              setMicError(null);
+              if (saved) {
+                setFailedVoices((prev) => [...prev.filter((v) => v.id !== recordingId), saved]);
+              } else {
+                void refreshFailedVoicesForChat(captureChatId);
+              }
+              focusComposerAtEnd();
+            }
+            return;
+          }
+          await pendingVoiceStore.delete(recordingId).catch(() => {});
+          if (chatIdRef.current === captureChatId) {
+            setMicError((prev) => prev || 'No speech was detected in the recording.');
+            focusComposerAtEnd();
+          }
+          return;
+        }
+
+        const preExisting = latestInputRef.current.trim();
+        const finalText = preExisting ? `${preExisting} ${spoken}` : spoken;
+        if (isStreamingRef.current) {
+          const saved = await pendingVoiceStore
+            .setStatus(
+              recordingId,
+              'failed',
+              'Wait for the current reply to finish, then tap Resend voice.'
+            )
+            .catch(() => null);
+          if (chatIdRef.current === captureChatId && saved) {
+            setFailedVoices((prev) => [...prev.filter((v) => v.id !== recordingId), saved]);
+          }
+          return;
+        }
+
+        setMicError(null);
+        const atts = [...attachmentsRef.current];
+        const useSearch = webSearchArmedRef.current;
+
+        let dispatched = false;
+        try {
+          await onSendMessageRef.current(finalText, atts, useSearch, () => {
+            dispatched = true;
+            void pendingVoiceStore.delete(recordingId).catch(() => {});
+            if (chatIdRef.current === captureChatId) {
+              setFailedVoices((prev) => prev.filter((v) => v.id !== recordingId));
+              latestInputRef.current = '';
+              onChangeInputRef.current('');
+              onClearAttachmentsRef.current();
+              onClearWebSearchRef.current();
+            }
+          });
+          if (!dispatched) {
+            void pendingVoiceStore.delete(recordingId).catch(() => {});
+          }
+        } catch (sendErr) {
+          if (!dispatched) {
+            const errMsg = (sendErr as Error)?.message || 'Failed to send voice message.';
+            const saved = await pendingVoiceStore
+              .setStatus(recordingId, 'failed', errMsg)
+              .catch(() => null);
+            if (chatIdRef.current === captureChatId) {
+              if (saved) {
+                setFailedVoices((prev) => [...prev.filter((v) => v.id !== recordingId), saved]);
+              } else {
+                void refreshFailedVoicesForChat(captureChatId);
+              }
+            }
+          }
         }
       };
 
@@ -362,26 +723,39 @@ export function ChatTab({
             !recordingAborted &&
             sessionId === voiceSessionCounterRef.current
           ) {
-            const wavBlob = chunkQueue.shift()!;
-            const priorContext = latestInputRef.current.trim();
+            const chunkPromise = chunkQueue.shift()!;
+            let currentSeq: number | null = null;
             try {
+              const { seq, blob } = await chunkPromise;
+              currentSeq = seq;
+              if (recordingAborted || sessionId !== voiceSessionCounterRef.current) return;
+              const priorContext = [latestInputRef.current.trim(), bufferedTranscript.trim()]
+                .filter(Boolean)
+                .join(' ');
               const transcript = await onTranscribeAudio(
-                wavBlob,
+                blob,
                 priorContext || undefined
               );
+              const text = (transcript || '').trim();
+              await pendingVoiceStore.markChunkTranscribed(recordingId, seq, text).catch(() => {});
               if (recordingAborted || sessionId !== voiceSessionCounterRef.current) return;
               setMicError(null);
-              const text = (transcript || '').trim();
               if (text) {
                 anyTranscriptEmitted = true;
-                const cur = latestInputRef.current;
-                const nextVal = cur.trim() ? `${cur.trimEnd()} ${text}` : text;
-                latestInputRef.current = nextVal;
-                onChangeInputRef.current(nextVal);
+                bufferedTranscript = bufferedTranscript
+                  ? `${bufferedTranscript} ${text}`
+                  : text;
               }
             } catch (err) {
+              const errMsg = (err as Error)?.message || 'Transcription failed';
+              if (currentSeq !== null) {
+                await pendingVoiceStore
+                  .markChunkFailed(recordingId, currentSeq, errMsg)
+                  .catch(() => {});
+              }
               if (recordingAborted || sessionId !== voiceSessionCounterRef.current) return;
-              setMicError((err as Error).message || 'Transcription failed');
+              anyChunkFailed = true;
+              lastFailureError = errMsg;
             } finally {
               if (sessionId === voiceSessionCounterRef.current) {
                 pendingTranscriptionsRef.current = Math.max(
@@ -400,29 +774,70 @@ export function ChatTab({
             chunkQueue.length === 0 &&
             pendingTranscriptionsRef.current === 0
           ) {
-            finishVoiceSession();
+            void finishVoiceSession();
           }
         }
       };
 
-      const dispatchChunk = (wavBlob: Blob) => {
+      const dispatchPcmChunk = (
+        pcmSamples: Float32Array,
+        durationMs: number,
+        sampleRate: number
+      ) => {
         if (recordingAborted || sessionId !== voiceSessionCounterRef.current) return;
+        const seq = chunkSeq++;
+        dispatchedChunkCount++;
         pendingTranscriptionsRef.current++;
-        chunkQueue.push(wavBlob);
+        const chunkWork = (async () => {
+          const blob = await encodeCompressedAudio(pcmSamples, sampleRate);
+          await pendingVoiceStore
+            .saveChunk({
+              id: recordingId,
+              chatId: captureChatId,
+              preExistingDraft: initialDraftAtStart,
+              seq,
+              blob,
+              durationMs,
+            })
+            .catch(() => {});
+          return { seq, blob };
+        })();
+        chunkQueue.push(chunkWork);
         void processQueue();
       };
 
       const chunker = new SilenceAudioChunker({
         sampleRate: audioCtx.sampleRate,
         silenceCutMs: 300,
-        minPatchMs: 5000,
-        maxPatchMs: 10000,
-        onChunk: dispatchChunk,
+        minPatchMs: 30000,
+        maxPatchMs: 45000,
+        onPcmChunk: dispatchPcmChunk,
       });
 
       processor.onaudioprocess = (ev) => {
         if (recordingEnded || sessionId !== voiceSessionCounterRef.current) return;
-        chunker.push(ev.inputBuffer.getChannelData(0));
+        const { inputBuffer } = ev;
+        const chCount = inputBuffer.numberOfChannels;
+        if (chCount <= 1) {
+          chunker.push(inputBuffer.getChannelData(0));
+          return;
+        }
+        const len = inputBuffer.length;
+        if (mixBuffer.length !== len) {
+          mixBuffer = new Float32Array(len);
+        }
+        mixBuffer.fill(0);
+        for (let ch = 0; ch < chCount; ch++) {
+          const data = inputBuffer.getChannelData(ch);
+          for (let i = 0; i < len; i++) {
+            mixBuffer[i] += data[i];
+          }
+        }
+        const inv = 1 / chCount;
+        for (let i = 0; i < len; i++) {
+          mixBuffer[i] *= inv;
+        }
+        chunker.push(mixBuffer);
       };
 
       source.connect(processor);
@@ -435,6 +850,7 @@ export function ChatTab({
         if (abort) {
           recordingAborted = true;
           chunkQueue.length = 0;
+          activeRecordingIdsRef.current.delete(recordingId);
         }
         micAnalyserRef.current = null;
         processor.onaudioprocess = null;
@@ -452,8 +868,9 @@ export function ChatTab({
           chunker.flush();
           if (pendingTranscriptionsRef.current > 0 || isProcessingQueue) {
             setIsTranscribing(true);
+            void pendingVoiceStore.setStatus(recordingId, 'transcribing').catch(() => {});
           } else {
-            finishVoiceSession();
+            void finishVoiceSession();
           }
         }
 
@@ -469,20 +886,229 @@ export function ChatTab({
       setIsRecording(true);
     } catch (err) {
       setMicError((err as Error).message || 'Could not access microphone');
+    } finally {
+      isStartingMicRef.current = false;
+    }
+  };
+
+  const handleDiscardFailedVoice = async (voiceId: string) => {
+    setFailedVoices((prev) => prev.filter((v) => v.id !== voiceId));
+    await pendingVoiceStore.delete(voiceId).catch(() => {});
+  };
+
+  const handleResendVoice = async (voice: PendingVoiceRecording) => {
+    if (
+      retryingVoiceId ||
+      isRecording ||
+      isTranscribing ||
+      isCheckingInternet ||
+      isStreamingRef.current
+    ) {
+      return;
+    }
+    setMicError(null);
+    setRetryingVoiceId(voice.id);
+    await pendingVoiceStore.setStatus(voice.id, 'transcribing').catch(() => {});
+
+    const latestSource =
+      (await pendingVoiceStore.getRecording(voice.id).catch(() => null)) || voice;
+    const orderedChunks = [...latestSource.chunks].sort((a, b) => a.seq - b.seq);
+    const pendingTotal = orderedChunks.filter(
+      (chunk) =>
+        Boolean(chunk.blob && chunk.blob.size > 0) &&
+        !(chunk.transcript !== undefined && chunk.transcript.trim().length > 0)
+    ).length;
+    setRetryingProgress(
+      pendingTotal > 0 ? { voiceId: voice.id, current: 1, total: pendingTotal } : null
+    );
+
+    let runningTranscript = '';
+    const savedPrefix = latestSource.preExistingDraft.trim();
+    let pendingCompleted = 0;
+
+    try {
+      for (const chunk of orderedChunks) {
+        const existingText = chunk.transcript?.trim() ?? '';
+        if (
+          chunk.transcript !== undefined &&
+          (existingText.length > 0 || !chunk.blob || chunk.blob.size === 0)
+        ) {
+          if (existingText) {
+            runningTranscript = runningTranscript
+              ? `${runningTranscript} ${existingText}`
+              : existingText;
+          }
+          continue;
+        }
+        if (!chunk.blob || chunk.blob.size === 0) continue;
+
+        setRetryingProgress(
+          pendingTotal > 0
+            ? {
+                voiceId: voice.id,
+                current: Math.min(pendingTotal, pendingCompleted + 1),
+                total: pendingTotal,
+              }
+            : null
+        );
+        const priorContext = [savedPrefix, runningTranscript].filter(Boolean).join(' ');
+        try {
+          const transcript = await onTranscribeAudio(
+            chunk.blob,
+            priorContext || undefined
+          );
+          const text = (transcript || '').trim();
+          await pendingVoiceStore
+            .markChunkTranscribed(voice.id, chunk.seq, text)
+            .catch(() => {});
+          pendingCompleted++;
+          if (text) {
+            runningTranscript = runningTranscript ? `${runningTranscript} ${text}` : text;
+          }
+        } catch (err) {
+          const errMsg = (err as Error)?.message || 'Voice transcription failed.';
+          const updated = await pendingVoiceStore
+            .markChunkFailed(voice.id, chunk.seq, errMsg)
+            .catch(() => null);
+          if (chatIdRef.current === latestSource.chatId) {
+            if (updated) {
+              setFailedVoices((prev) =>
+                prev.map((v) => (v.id === voice.id ? updated : v))
+              );
+            } else {
+              await refreshFailedVoicesForChat(latestSource.chatId);
+            }
+          }
+          return;
+        }
+      }
+
+      const spoken = runningTranscript.trim();
+      if (!spoken) {
+        const latestRecord = await pendingVoiceStore.getRecording(voice.id).catch(() => null);
+        const hasRetainedAudio = (latestRecord?.chunks || voice.chunks).some(
+          (c) => Boolean(c.blob && c.blob.size > 0)
+        );
+        if (hasRetainedAudio) {
+          const updated = await pendingVoiceStore
+            .setStatus(
+              voice.id,
+              'failed',
+              'Transcription returned empty text. Tap Resend voice to try again.'
+            )
+            .catch(() => null);
+          if (chatIdRef.current === voice.chatId) {
+            if (updated) {
+              setFailedVoices((prev) =>
+                prev.map((v) => (v.id === voice.id ? updated : v))
+              );
+            } else {
+              await refreshFailedVoicesForChat(voice.chatId);
+            }
+          }
+          return;
+        }
+        await pendingVoiceStore.delete(voice.id).catch(() => {});
+        if (chatIdRef.current === voice.chatId) {
+          setFailedVoices((prev) => prev.filter((v) => v.id !== voice.id));
+          setMicError('No speech was detected in the recording.');
+        }
+        return;
+      }
+
+      if (isStreamingRef.current) {
+        const updated = await pendingVoiceStore
+          .setStatus(
+            voice.id,
+            'failed',
+            'Wait for the current reply to finish, then tap Resend voice.'
+          )
+          .catch(() => null);
+        if (chatIdRef.current === voice.chatId && updated) {
+          setFailedVoices((prev) =>
+            prev.map((v) => (v.id === voice.id ? updated : v))
+          );
+        }
+        return;
+      }
+
+      const curDraft = latestInputRef.current.trim();
+      const prefix = curDraft || savedPrefix;
+      const finalText = prefix ? `${prefix} ${spoken}` : spoken;
+      const atts = [...attachmentsRef.current];
+      const useSearch = webSearchArmedRef.current;
+
+      let dispatched = false;
+      try {
+        await onSendMessageRef.current(finalText, atts, useSearch, () => {
+          dispatched = true;
+          void pendingVoiceStore.delete(voice.id).catch(() => {});
+          if (chatIdRef.current === voice.chatId) {
+            setFailedVoices((prev) => prev.filter((v) => v.id !== voice.id));
+            if (curDraft && curDraft === prefix) {
+              latestInputRef.current = '';
+              onChangeInputRef.current('');
+            }
+            onClearAttachmentsRef.current();
+            onClearWebSearchRef.current();
+          }
+        });
+        if (!dispatched) {
+          await pendingVoiceStore.delete(voice.id).catch(() => {});
+          if (chatIdRef.current === voice.chatId) {
+            setFailedVoices((prev) => prev.filter((v) => v.id !== voice.id));
+          }
+        }
+      } catch (sendErr) {
+        if (!dispatched) {
+          const errMsg = (sendErr as Error)?.message || 'Failed to send voice message.';
+          const updated = await pendingVoiceStore
+            .setStatus(voice.id, 'failed', errMsg)
+            .catch(() => null);
+          if (chatIdRef.current === voice.chatId) {
+            if (updated) {
+              setFailedVoices((prev) =>
+                prev.map((v) => (v.id === voice.id ? updated : v))
+              );
+            } else {
+              await refreshFailedVoicesForChat(voice.chatId);
+            }
+          }
+        }
+      }
+    } finally {
+      setRetryingVoiceId((curr) => (curr === voice.id ? null : curr));
+      setRetryingProgress((curr) => (curr?.voiceId === voice.id ? null : curr));
     }
   };
 
   const submitMessage = async () => {
-    if (isStreaming) return;
+    if (isStreaming || isRecording || isTranscribing || isSubmittingRef.current) return;
     const text = input.trim();
     if (!text && attachments.length === 0) return;
+    isSubmittingRef.current = true;
     setMicError(null);
+    const submitChatId = chatId;
     const useSearch = webSearchArmed;
     const atts = [...attachments];
+    let dispatched = false;
     onChangeInput('');
-    onClearAttachments();
-    onClearWebSearch();
-    await onSendMessage(text, atts, useSearch);
+    try {
+      await onSendMessage(text, atts, useSearch, () => {
+        dispatched = true;
+        isSubmittingRef.current = false;
+        if (chatIdRef.current === submitChatId) {
+          onClearAttachmentsRef.current();
+          onClearWebSearchRef.current();
+        }
+      });
+    } catch {
+      if (!dispatched && chatIdRef.current === submitChatId) {
+        onChangeInputRef.current(input);
+      }
+    } finally {
+      isSubmittingRef.current = false;
+    }
   };
 
   const savedQuestionNormalized = useMemo(
@@ -543,7 +1169,7 @@ export function ChatTab({
           className={
             isFirstMessageMode
               ? 'relative z-10 chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 sm:px-8 pt-14 pb-3 flex flex-col items-center justify-end'
-              : 'relative z-10 chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 sm:px-6 lg:px-8 pt-16 pb-24'
+              : 'relative z-10 chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 sm:px-6 lg:px-8 pt-16 pb-28'
           }
         >
           <AnimatePresence mode="popLayout" custom={waitingExitCustom}>
@@ -607,10 +1233,24 @@ export function ChatTab({
             const topGapClass = idx === 0 ? '' : isSameSender ? 'mt-1.5' : 'mt-3.5';
 
             if (msg.memoryStage) {
+              const isMemoryTarget =
+                contextMenu?.target.kind === 'message' &&
+                contextMenu.target.messageId === msg.id;
               return (
                 <div
                   key={msg.id}
-                  className={`${topGapClass} max-w-[68rem] mx-auto p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 text-xs text-slate-600 dark:text-slate-300 space-y-1`}
+                  onContextMenu={(e) =>
+                    openChatContextMenu(e, {
+                      kind: 'message',
+                      messageId: msg.id,
+                      selectedText: (window.getSelection()?.toString() || '').trim(),
+                    })
+                  }
+                  className={`${topGapClass} max-w-[68rem] mx-auto p-3.5 rounded-xl border bg-white/80 dark:bg-slate-900/60 text-xs text-slate-600 dark:text-slate-300 space-y-1 transition-shadow ${
+                    isMemoryTarget
+                      ? 'border-red-300 dark:border-red-700 ring-2 ring-red-400/35'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
                 >
                   <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 font-medium">
                     <span>Legacy Embedded Memory · Stage {msg.memoryStage}</span>
@@ -623,15 +1263,32 @@ export function ChatTab({
             const isUser = msg.role === 'user';
             const assistantSegments = !isUser ? splitAssistantMessageByQa(msg.content) : null;
             const hasInlineQa = Boolean(assistantSegments?.some((s) => s.type === 'qa'));
+            const isMessageContextTarget =
+              contextMenu?.target.kind === 'message' &&
+              contextMenu.target.messageId === msg.id;
+            const canDeleteSingleAtt = Boolean(
+              msg.content.trim() || (msg.attachments?.length ?? 0) > 1
+            );
 
             return (
               <div key={msg.id} className={`${topGapClass} flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                 <div
-                  className={
-                    isUser
-                      ? 'max-w-[85%] px-1 py-0.5 text-slate-900 dark:text-slate-100'
-                      : 'max-w-[68rem] w-full rounded-xl px-4 py-2.5 border bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
+                  onContextMenu={(e) =>
+                    openChatContextMenu(e, {
+                      kind: 'message',
+                      messageId: msg.id,
+                      selectedText: (window.getSelection()?.toString() || '').trim(),
+                    })
                   }
+                  className={`${
+                    isUser
+                      ? 'max-w-[85%] px-1 py-0.5 text-slate-900 dark:text-slate-100 rounded-xl'
+                      : 'max-w-[68rem] w-full rounded-xl px-4 py-2.5 border bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
+                  } ${
+                    isMessageContextTarget
+                      ? 'ring-2 ring-red-400/45 dark:ring-red-500/45 transition-shadow'
+                      : ''
+                  }`}
                 >
                   {hasInlineQa && assistantSegments ? (
                     <div className="space-y-3">
@@ -723,11 +1380,28 @@ export function ChatTab({
                     <div className="mt-2.5 flex flex-wrap gap-2">
                       {msg.attachments
                         .filter((a) => a.kind === 'image' && a.dataUrl)
-                        .map((img) =>
-                          brokenImageIds[img.id] ? (
+                        .map((img) => {
+                          const isAttTarget =
+                            contextMenu?.target.kind === 'messageAttachment' &&
+                            contextMenu.target.messageId === msg.id &&
+                            contextMenu.target.attachmentId === img.id;
+                          return brokenImageIds[img.id] ? (
                             <div
                               key={img.id}
-                              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200"
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: img.id,
+                                  attachmentKind: 'image',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
+                              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200 ${
+                                isAttTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
                             >
                               <ImageIcon className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
                               <span className="max-w-[14rem] truncate">{img.name}</span>
@@ -739,8 +1413,21 @@ export function ChatTab({
                               onClick={() =>
                                 setLightboxImage({ src: img.dataUrl!, name: img.name })
                               }
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: img.id,
+                                  attachmentKind: 'image',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
                               aria-label={`Zoom image ${img.name}`}
-                              className="group relative rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus-visible:outline-2 focus-visible:outline-sky-500"
+                              className={`group relative rounded-lg overflow-hidden border bg-white dark:bg-slate-950 focus-visible:outline-2 focus-visible:outline-sky-500 ${
+                                isAttTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
                             >
                               <img
                                 src={img.dataUrl}
@@ -752,27 +1439,46 @@ export function ChatTab({
                                 className="h-32 w-48 object-cover transition-transform duration-150 group-hover:scale-105"
                               />
                             </button>
-                          )
-                        )}
+                          );
+                        })}
                       {msg.attachments
                         .filter((a) => a.kind === 'text' && a.textContent)
-                        .map((docAtt) => (
-                          <button
-                            key={docAtt.id}
-                            type="button"
-                            onClick={() =>
-                              setPreviewTextDoc({
-                                name: docAtt.name,
-                                content: docAtt.textContent || '',
-                              })
-                            }
-                            aria-label={`Preview attached file ${docAtt.name}`}
-                            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-sky-300 dark:hover:border-sky-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors focus-visible:outline-2 focus-visible:outline-sky-500"
-                          >
-                            <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                            <span className="max-w-[15rem] truncate">{docAtt.name}</span>
-                          </button>
-                        ))}
+                        .map((docAtt) => {
+                          const isDocTarget =
+                            contextMenu?.target.kind === 'messageAttachment' &&
+                            contextMenu.target.messageId === msg.id &&
+                            contextMenu.target.attachmentId === docAtt.id;
+                          return (
+                            <button
+                              key={docAtt.id}
+                              type="button"
+                              onClick={() =>
+                                setPreviewTextDoc({
+                                  name: docAtt.name,
+                                  content: docAtt.textContent || '',
+                                })
+                              }
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: docAtt.id,
+                                  attachmentKind: 'file',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
+                              aria-label={`Preview attached file ${docAtt.name}`}
+                              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 hover:border-sky-300 dark:hover:border-sky-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors focus-visible:outline-2 focus-visible:outline-sky-500 ${
+                                isDocTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                              <span className="max-w-[15rem] truncate">{docAtt.name}</span>
+                            </button>
+                          );
+                        })}
                     </div>
                   ) : null}
 
@@ -813,19 +1519,6 @@ export function ChatTab({
           </AnimatePresence>
         </div>
 
-        {/* Jump-to-bottom button */}
-        {!isFirstMessageMode && showJumpBottom ? (
-          <button
-            type="button"
-            onClick={() => scrollToBottom('smooth')}
-            aria-label="Jump to bottom"
-            className="absolute bottom-20 right-6 z-20 h-9 px-3 rounded-full border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-md text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
-          >
-            <ArrowDown className="w-3.5 h-3.5" />
-            <span>Jump to bottom</span>
-          </button>
-        ) : null}
-
         {/* Drag-over indicator */}
         {isDraggingOver ? (
           <div className="absolute inset-4 z-30 rounded-xl border-2 border-dashed border-sky-500 bg-sky-50/90 dark:bg-sky-950/85 flex items-center justify-center pointer-events-none">
@@ -854,17 +1547,40 @@ export function ChatTab({
         {/* Persistent Prompt Bar: centered on first message, floats directly over the scroll feed once active */}
         <motion.footer
           layout="position"
-          transition={{ layout: { duration: 0.78, ease: [0.22, 1, 0.36, 1] } }}
+          transition={{
+            layout: {
+              duration: messages.length <= 1 ? 0.78 : 0.22,
+              ease: [0.22, 1, 0.36, 1],
+            },
+          }}
           className={
             isFirstMessageMode
-              ? 'pointer-events-none relative z-20 shrink-0 w-full max-w-[44rem] mx-auto px-4 sm:px-8 pt-0 pb-2 flex flex-col gap-2 select-none transition-[max-width,padding] duration-[780ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
-              : 'pointer-events-none absolute bottom-0 inset-x-0 z-20 w-full max-w-[120rem] mx-auto px-4 pb-[14px] flex flex-col gap-2 select-none transition-[max-width,padding] duration-[780ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+              ? 'pointer-events-none relative z-20 shrink-0 w-full max-w-[44rem] mx-auto px-4 sm:px-8 pt-0 pb-[max(8px,env(safe-area-inset-bottom))] flex flex-col gap-2 select-none transition-[max-width,padding] duration-[780ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+              : 'pointer-events-none absolute bottom-0 inset-x-0 z-20 w-full max-w-[120rem] mx-auto px-3 sm:px-4 pb-[max(14px,env(safe-area-inset-bottom))] flex flex-col gap-2 select-none transition-[max-width,padding] duration-[780ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
           }
         >
+          {/* Jump-to-bottom button anchored independently above the composer footer so toggling it never shifts the text box */}
+          <AnimatePresence>
+            {!isFirstMessageMode && showJumpBottom ? (
+              <motion.button
+                key="jump-to-bottom-btn"
+                type="button"
+                onClick={() => scrollToBottom('smooth')}
+                aria-label="Jump to bottom"
+                initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="pointer-events-auto absolute bottom-full right-4 sm:right-5 mb-2 h-9 px-3 rounded-full border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-md text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+                <span>Jump to bottom</span>
+              </motion.button>
+            ) : null}
+          </AnimatePresence>
           {isSearchingWeb ||
           Boolean(fileProcessingStatus) ||
           webSearchArmed ||
-          micError ||
           attachments.length > 0 ? (
             <div className="pointer-events-auto rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md shadow-[0_6px_22px_-6px_rgba(15,23,42,0.12)] px-3 py-2 space-y-2">
               {fileProcessingStatus ? (
@@ -885,26 +1601,19 @@ export function ChatTab({
                 </div>
               ) : null}
 
-              {micError ? (
-                <div className="flex items-center justify-between gap-2 text-xs text-red-600 dark:text-red-400">
-                  <span className="min-w-0 break-words">{micError}</span>
-                  <button
-                    type="button"
-                    onClick={() => setMicError(null)}
-                    aria-label="Dismiss voice error"
-                    className="h-5 w-5 rounded hover:bg-red-100 dark:hover:bg-red-900/40 inline-flex items-center justify-center shrink-0"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : null}
-
               {attachments.length > 0 ? (
                 <div className="flex flex-wrap gap-2">
                   {attachments.map((att) =>
                     att.kind === 'image' && att.dataUrl ? (
                       <div
                         key={att.id}
+                        onContextMenu={(e) =>
+                          openChatContextMenu(e, {
+                            kind: 'pendingAttachment',
+                            attachmentId: att.id,
+                            attachmentKind: 'image',
+                          })
+                        }
                         className="relative group rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50 dark:bg-slate-800"
                       >
                         {brokenImageIds[att.id] ? (
@@ -936,6 +1645,13 @@ export function ChatTab({
                     ) : (
                       <div
                         key={att.id}
+                        onContextMenu={(e) =>
+                          openChatContextMenu(e, {
+                            kind: 'pendingAttachment',
+                            attachmentId: att.id,
+                            attachmentKind: 'file',
+                          })
+                        }
                         className="relative group inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-2.5 pr-7 py-2 text-xs text-slate-700 dark:text-slate-200"
                       >
                         <button
@@ -973,109 +1689,256 @@ export function ChatTab({
               e.preventDefault();
               void submitMessage();
             }}
-            className={`pointer-events-auto w-full min-w-0 min-h-10 rounded-xl border backdrop-blur-md flex items-end gap-1.5 overflow-hidden transition-[border-color,box-shadow,background-color] duration-200 ${
+            className={`pointer-events-auto relative w-full min-w-0 rounded-xl border backdrop-blur-md flex flex-col overflow-hidden transition-[border-color,box-shadow,background-color] duration-300 ${
               isRecording
-                ? 'h-[42px] p-0 border-sky-300/90 dark:border-sky-500/70 bg-sky-50/85 dark:bg-sky-950/70 shadow-[0_8px_24px_-8px_rgba(37,99,235,0.22)]'
-                : `py-[3px] pl-[14px] pr-[5px] bg-white/80 dark:bg-slate-900/80 focus-within:border-slate-300 dark:focus-within:border-slate-600 focus-within:shadow-[0_10px_28px_-10px_rgba(15,23,42,0.14)] ${
-                    isFirstMessageMode
-                      ? 'border-slate-200/90 dark:border-slate-700/80 shadow-[0_8px_24px_-10px_rgba(15,23,42,0.1)]'
-                      : 'border-slate-200/80 dark:border-slate-700/80 shadow-[0_6px_22px_-6px_rgba(15,23,42,0.12)]'
-                  }`
+                ? 'border-[rgba(74,128,142,0.38)] dark:border-sky-500/45 bg-[#fbfdfe]/95 dark:bg-slate-900/90 shadow-[inset_0_2px_6px_rgba(64,118,132,0.05),0_14px_36px_-10px_rgba(46,92,106,0.14)] dark:shadow-[inset_0_2px_8px_rgba(14,116,144,0.18),0_14px_36px_-10px_rgba(2,132,199,0.22)]'
+                : micError
+                  ? 'border-red-300/85 dark:border-red-500/45 bg-white/85 dark:bg-slate-900/85 shadow-[0_6px_22px_-6px_rgba(239,68,68,0.16)]'
+                  : failedVoices.length > 0
+                    ? 'border-amber-300/70 dark:border-amber-500/35 bg-white/85 dark:bg-slate-900/85 shadow-[0_6px_22px_-6px_rgba(15,23,42,0.12)]'
+                    : `bg-white/80 dark:bg-slate-900/80 focus-within:border-slate-300 dark:focus-within:border-slate-600 focus-within:shadow-[0_10px_28px_-10px_rgba(15,23,42,0.14)] ${
+                        isFirstMessageMode
+                          ? 'border-slate-200/90 dark:border-slate-700/80 shadow-[0_8px_24px_-10px_rgba(15,23,42,0.1)]'
+                          : 'border-slate-200/80 dark:border-slate-700/80 shadow-[0_6px_22px_-6px_rgba(15,23,42,0.12)]'
+                      }`
             }`}
           >
-            {isRecording ? (
-              <button
-                type="button"
-                onClick={handleToggleMic}
-                aria-pressed={true}
-                aria-label="Stop recording"
-                title={getStopRecordingPrompt(isTouchDevice)}
-                className="relative w-full h-full flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-600"
-              >
-                <AudioWaveCanvas analyserRef={micAnalyserRef} />
-                {!isFirstMessageMode ? (
-                  <span className="pointer-events-none absolute right-2.5 px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-700/70 text-[11px] font-medium text-sky-700 dark:text-sky-300 backdrop-blur-xs shadow-2xs">
-                    {getStopRecordingPrompt(isTouchDevice)}
-                  </span>
-                ) : null}
-              </button>
-            ) : (
-              <>
-                <label htmlFor="chat-composer-input" className="sr-only">
-                  Ask your study tutor
-                </label>
-                <textarea
-                  id="chat-composer-input"
-                  ref={textareaRef}
-                  dir="auto"
-                  rows={1}
-                  value={input}
-                  onFocus={() => setIsComposerFocused(true)}
-                  onBlur={() => setIsComposerFocused(false)}
-                  onChange={(e) => {
-                    onChangeInput(e.target.value);
-                  }}
-                  onPaste={handlePaste}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void submitMessage();
-                      return;
-                    }
-                    const undoPressed = isUndoShortcut(e);
-                    const redoPressed = !undoPressed && isRedoShortcut(e);
-                    if (
-                      (undoPressed || redoPressed) &&
-                      e.key.toLowerCase() !== 'z' &&
-                      e.key.toLowerCase() !== 'y' &&
-                      typeof document.execCommand === 'function'
-                    ) {
-                      e.preventDefault();
-                      document.execCommand(undoPressed ? 'undo' : 'redo');
-                    }
-                  }}
-                  placeholder="Ask a question..."
-                  className="bidi-plaintext flex-1 min-w-0 self-center min-h-8 resize-none overflow-hidden border-0 bg-transparent py-[5px] text-[13.5px] leading-[22px] text-[#0f172a] dark:text-slate-100 placeholder:text-[#94a3b8] dark:placeholder:text-slate-500 focus:outline-none"
-                />
-                {isStreaming ? (
-                  <button
-                    type="button"
-                    onClick={onCancelStream}
-                    aria-label="Stop generating"
-                    title="Stop generating"
-                    className="h-[30px] mb-[1px] px-2.5 rounded-lg bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                  >
-                    <Square className="w-3 h-3 fill-current" />
-                    <span>Stop</span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={Boolean(fileProcessingStatus)}
-                  aria-label="Attach files"
-                  title="Attach images, PDF, Word (.docx), or text files"
-                  className="w-[30px] h-[30px] mb-[1px] rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-[#0f172a] dark:hover:text-slate-100 disabled:opacity-50 inline-flex items-center justify-center shrink-0 transition-all duration-150 focus-visible:outline-2 focus-visible:outline-sky-600"
+            <AnimatePresence initial={false}>
+              {failedVoices.length > 0 && !isRecording ? (
+                <motion.div
+                  key="integrated-failed-voices"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden border-b border-amber-500/15 dark:border-amber-400/15 bg-amber-50/70 dark:bg-amber-500/[0.06]"
                 >
-                  <Paperclip className="w-4 h-4" />
-                </button>
+                  <div className="divide-y divide-amber-500/10 dark:divide-amber-400/10">
+                    {failedVoices.map((voice) => {
+                      const isRetryingThis = retryingVoiceId === voice.id;
+                      const durationText =
+                        voice.totalDurationMs > 0
+                          ? formatVoiceDurationShort(voice.totalDurationMs)
+                          : '';
+                      return (
+                        <div
+                          key={voice.id}
+                          onContextMenu={(e) =>
+                            openChatContextMenu(e, {
+                              kind: 'failedVoice',
+                              voiceId: voice.id,
+                            })
+                          }
+                          className="flex items-center justify-between gap-3 pl-[14px] pr-2 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1 flex items-center gap-2">
+                            <Mic className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              <span className="text-xs font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap tabular-nums">
+                                Voice not sent{durationText ? ` · ${durationText}` : ''}
+                              </span>
+                              {voice.lastError ? (
+                                <span
+                                  title={voice.lastError}
+                                  className="text-[11.5px] text-amber-700/90 dark:text-amber-300/80 truncate max-w-[28rem]"
+                                >
+                                  {voice.lastError}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleResendVoice(voice)}
+                              disabled={
+                                Boolean(retryingVoiceId) ||
+                                isRecording ||
+                                isTranscribing ||
+                                isCheckingInternet ||
+                                isStreaming
+                              }
+                              className="h-7 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-55 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              {isRetryingThis ? (
+                                <>
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>
+                                    {retryingProgress?.voiceId === voice.id && retryingProgress.total > 1
+                                      ? `Sending ${retryingProgress.current}/${retryingProgress.total}…`
+                                      : 'Sending…'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <RotateCw className="w-3 h-3" />
+                                  <span>Resend voice</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDiscardFailedVoice(voice.id)}
+                              disabled={isRetryingThis}
+                              aria-label="Discard failed voice"
+                              title="Discard saved voice"
+                              className="h-7 w-7 rounded-lg hover:bg-amber-500/15 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 inline-flex items-center justify-center disabled:opacity-40 transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+
+            <div className="relative w-full min-h-10 flex items-end gap-1.5 py-[3px] pl-[14px] pr-[5px]">
+              <AudioWaveCanvas isListening={isRecording} analyserRef={micAnalyserRef} />
+              {isRecording ? (
                 <button
                   type="button"
                   onClick={handleToggleMic}
-                  disabled={isTranscribing}
-                  aria-pressed={false}
-                  aria-label={isTranscribing ? 'Finishing transcription' : 'Voice input'}
-                  title="Voice input"
-                  className="w-[30px] h-[30px] mb-[1px] rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-[#0f172a] dark:hover:text-slate-100 inline-flex items-center justify-center shrink-0 transition-all duration-150 focus-visible:outline-2 focus-visible:outline-sky-600"
+                  aria-label="Stop recording"
+                  title={getStopRecordingPrompt(isTouchDevice)}
+                  className="absolute inset-0 z-[1] cursor-pointer bg-transparent"
+                />
+              ) : null}
+              <AnimatePresence>
+                {micError && !isRecording ? (
+                  <motion.div
+                    key={micError}
+                    role="status"
+                    aria-live="polite"
+                    onClick={() => {
+                      setMicError(null);
+                      textareaRef.current?.focus();
+                    }}
+                    initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }}
+                    animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+                    exit={{ opacity: 0, y: -5, filter: 'blur(3px)' }}
+                    transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                    className={`bidi-plaintext absolute inset-y-0 left-[14px] ${
+                      isStreaming ? 'right-[142px]' : 'right-[74px]'
+                    } z-[2] flex items-center cursor-text select-none`}
+                  >
+                    <span className="text-[12.5px] sm:text-[13.5px] leading-snug text-red-600 dark:text-red-400 font-medium line-clamp-2">
+                      {micError}
+                    </span>
+                  </motion.div>
+                ) : null}
+              </AnimatePresence>
+              <label htmlFor="chat-composer-input" className="sr-only">
+                Ask your study tutor
+              </label>
+              <textarea
+                id="chat-composer-input"
+                ref={textareaRef}
+                dir="auto"
+                rows={1}
+                value={input}
+                onFocus={() => setIsComposerFocused(true)}
+                onBlur={() => setIsComposerFocused(false)}
+                onChange={(e) => {
+                  if (micError) setMicError(null);
+                  onChangeInput(e.target.value);
+                }}
+                onPaste={handlePaste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void submitMessage();
+                    return;
+                  }
+                  const undoPressed = isUndoShortcut(e);
+                  const redoPressed = !undoPressed && isRedoShortcut(e);
+                  if (
+                    (undoPressed || redoPressed) &&
+                    e.key.toLowerCase() !== 'z' &&
+                    e.key.toLowerCase() !== 'y' &&
+                    typeof document.execCommand === 'function'
+                  ) {
+                    e.preventDefault();
+                    document.execCommand(undoPressed ? 'undo' : 'redo');
+                  }
+                }}
+                placeholder="Ask a question..."
+                className={`bidi-plaintext flex-1 min-w-0 self-center min-h-8 resize-none overflow-hidden border-0 bg-transparent py-[5px] text-[13.5px] leading-[22px] text-[#0f172a] dark:text-slate-100 placeholder:text-[#94a3b8] dark:placeholder:text-slate-500 focus:outline-none transition-opacity duration-250 ${
+                  isRecording || Boolean(micError) ? 'opacity-0 pointer-events-none' : ''
+                }`}
+              />
+              {isStreaming && !isRecording ? (
+                <button
+                  type="button"
+                  onClick={onCancelStream}
+                  aria-label="Stop generating"
+                  title="Stop generating"
+                  className="relative z-[2] h-[30px] mb-[1px] px-2.5 rounded-lg bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors"
                 >
-                  {isTranscribing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Mic className="w-4 h-4" />
-                  )}
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop</span>
                 </button>
-              </>
-            )}
+              ) : null}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={Boolean(fileProcessingStatus) || isRecording}
+                aria-label="Attach files"
+                title="Attach images, PDF, Word (.docx), or text files"
+                className={`relative z-[2] w-[30px] h-[30px] mb-[1px] rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-[#0f172a] dark:hover:text-slate-100 disabled:opacity-50 inline-flex items-center justify-center shrink-0 transition-all duration-150 focus-visible:outline-2 focus-visible:outline-sky-600 ${
+                  isRecording ? 'opacity-0 pointer-events-none' : ''
+                }`}
+              >
+                <Paperclip className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleMic}
+                disabled={isTranscribing || isCheckingInternet}
+                aria-pressed={isRecording}
+                aria-label={
+                  isRecording
+                    ? 'Stop recording'
+                    : isCheckingInternet
+                      ? 'Checking internet connection'
+                      : isTranscribing
+                        ? 'Finishing transcription'
+                        : 'Voice input'
+                }
+                title={
+                  isRecording
+                    ? getStopRecordingPrompt(isTouchDevice)
+                    : isCheckingInternet
+                      ? 'Checking internet connection…'
+                      : 'Voice input'
+                }
+                className={`relative z-[2] w-[30px] h-[30px] mb-[1px] inline-flex items-center justify-center shrink-0 transition-all duration-200 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-sky-600 ${
+                  isRecording
+                    ? 'rounded-full bg-[#fbfdfe]/75 dark:bg-slate-900/75 backdrop-blur-xs text-[#3c7180] dark:text-sky-300 shadow-2xs'
+                    : 'rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-[#0f172a] dark:hover:text-slate-100'
+                }`}
+              >
+                {isTranscribing || isCheckingInternet ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <>
+                    <Mic
+                      className={`w-4 h-4 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        isRecording ? 'opacity-0 scale-50' : 'opacity-100 scale-100'
+                      }`}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className={`drop-stop-ring absolute w-[10px] h-[10px] rounded-full border-[1.6px] border-[#3c7180] dark:border-sky-300 bg-[rgba(90,148,162,0.25)] dark:bg-sky-400/25 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        isRecording ? 'opacity-100 scale-100' : 'opacity-0 scale-[0.4] pointer-events-none'
+                      }`}
+                    />
+                  </>
+                )}
+              </button>
+            </div>
           </form>
         </motion.footer>
 
@@ -1153,6 +2016,181 @@ export function ChatTab({
             </div>
           </div>
         ) : null}
+        {/* Right-Click Context Menu Popup */}
+        {contextMenu && typeof document !== 'undefined'
+          ? createPortal(
+              <div
+                ref={contextMenuRef}
+                role="menu"
+                aria-label="Chat item actions"
+                onContextMenu={(e) => e.preventDefault()}
+                style={{
+                  left: `${
+                    contextMenuCoords?.left ??
+                    clampContextMenuPosition(
+                      contextMenu.clientX,
+                      contextMenu.clientY,
+                      156,
+                      44,
+                      typeof window !== 'undefined' ? window.innerWidth : 1200,
+                      typeof window !== 'undefined' ? window.innerHeight : 800
+                    ).left
+                  }px`,
+                  top: `${
+                    contextMenuCoords?.top ??
+                    clampContextMenuPosition(
+                      contextMenu.clientX,
+                      contextMenu.clientY,
+                      156,
+                      44,
+                      typeof window !== 'undefined' ? window.innerWidth : 1200,
+                      typeof window !== 'undefined' ? window.innerHeight : 800
+                    ).top
+                  }px`,
+                }}
+                className="fixed z-[75] min-w-[7.25rem] rounded-lg border border-slate-200/95 dark:border-slate-700/90 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[0_10px_28px_-6px_rgba(15,23,42,0.22)] p-1 flex flex-col gap-0.5 select-none"
+              >
+                {contextMenu.target.kind === 'message' ? (
+                  <>
+                    {contextMenu.target.selectedText ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const txt = contextMenu.target.kind === 'message'
+                            ? contextMenu.target.selectedText
+                            : '';
+                          if (txt) {
+                            void navigator.clipboard?.writeText(txt).catch(() => {});
+                          }
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 transition-colors cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+                        <span>Copy</span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const targetMsgId =
+                          contextMenu.target.kind === 'message'
+                            ? contextMenu.target.messageId
+                            : null;
+                        setContextMenu(null);
+                        if (targetMsgId) {
+                          void onDeleteMessage(targetMsgId);
+                        }
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 inline-flex items-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Delete</span>
+                    </button>
+                  </>
+                ) : contextMenu.target.kind === 'messageAttachment' ? (
+                  <>
+                    {contextMenu.target.canDeleteOnlyAttachment ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            const tgt = contextMenu.target;
+                            setContextMenu(null);
+                            if (tgt.kind === 'messageAttachment') {
+                              void onDeleteMessageAttachment(
+                                tgt.messageId,
+                                tgt.attachmentId
+                              );
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            Delete{' '}
+                            {contextMenu.target.attachmentKind === 'image'
+                              ? 'image'
+                              : 'file'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            const tgt = contextMenu.target;
+                            setContextMenu(null);
+                            if (tgt.kind === 'messageAttachment') {
+                              void onDeleteMessage(tgt.messageId);
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+                          <span>Delete message</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const tgt = contextMenu.target;
+                          setContextMenu(null);
+                          if (tgt.kind === 'messageAttachment') {
+                            void onDeleteMessageAttachment(
+                              tgt.messageId,
+                              tgt.attachmentId
+                            );
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </>
+                ) : contextMenu.target.kind === 'pendingAttachment' ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const tgt = contextMenu.target;
+                      setContextMenu(null);
+                      if (tgt.kind === 'pendingAttachment') {
+                        onRemoveAttachment(tgt.attachmentId);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Delete</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const tgt = contextMenu.target;
+                      setContextMenu(null);
+                      if (tgt.kind === 'failedVoice') {
+                        void handleDiscardFailedVoice(tgt.voiceId);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Delete</span>
+                  </button>
+                )}
+              </div>,
+              document.body
+            )
+          : null}
       </div>
     </MotionConfig>
   );

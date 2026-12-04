@@ -7,14 +7,38 @@ import {
   splitAssistantMessageByQa,
 } from './qaParser';
 import {
+  buildTranscriptFromRecording,
+  createTestPendingVoiceStore,
+  formatVoiceDurationShort,
+} from './pendingVoiceStore';
+import { checkInternetForRecording } from './networkCheck';
+import { transcribeWithRetry } from './voiceRetry';
+import {
+  clampContextMenuPosition,
+  removeChatMessageAttachmentWithMemory,
+  removeChatMessageWithMemory,
+} from './chatDeletion';
+import {
   GeminiKeyPool,
   getGeminiKeysFromEnv,
   parseGeminiKeyList,
 } from '../../server/geminiKeyPool';
 import {
+  assertPublicHttpUrl,
+  isPrivateOrReservedIp,
+} from '../../server/urlGuard';
+import {
   computePathwayConnectors,
+  detectDocumentDirection,
   detectDominantDirection,
+  resolveContextualDirection,
 } from './pathwayLayout';
+import {
+  isBoxDrawingLine,
+  isDiagramCodeLanguage,
+  matchUnfencedDiagramBlock,
+  parseStandaloneFlowchainDiagram,
+} from './diagramLayout';
 import {
   analyzeActiveWindow,
   assembleContextPrompt,
@@ -58,10 +82,13 @@ import {
   serializeConvertedBlocksForPrompt,
 } from './imageCrop';
 import {
+  encodeCompressedAudio,
   encodeMonoWav,
   SilenceAudioChunker,
   TARGET_SAMPLE_RATE,
+  upsampleMonoPcm,
 } from './voiceChunker';
+import { buildOpusHead, muxOpusPacketsToWebm } from './webmMuxer';
 import {
   buildTextbookImageCatalog,
   collectShownTextbookImageCodes,
@@ -72,12 +99,20 @@ import {
 import {
   appendDroppedTextToTextbook,
   applyDraggedFigurePlacement,
+  applyHierarchyEnterKey,
+  applyHierarchyTabKey,
   applyLineDraggedFigurePlacement,
   buildDragBaseFlow,
+  buildHierarchyTree,
+  classifyBoxGroupVariant,
+  classifyCalloutVariantFromText,
+  classifyHeadingVariant,
+  classifyTextBlockHeadingMeta,
   cleanConsistentFigureCaption,
   cleanScrapedWebpageFallback,
   coalesceAdjacentTextBlocks,
   computeResizedFigureWidthPct,
+  computeTextbookBlockHierarchy,
   convertMarkdownImagesToImageBoxes,
   dedupeAdjacentFigureCaptions,
   ensureWebpageMarkdownHasTitle,
@@ -90,11 +125,16 @@ import {
   inferFigureBoxLayout,
   inferUniversalHeadingLevel,
   isGenericOrEmptyFigureCaption,
+  isMarkdownTableSeparatorLine,
+  mergeSplitTableBlocks,
   normalizeBlocksToParagraphs,
   normalizeMarkdownHeadingHierarchy,
+  normalizeMarkdownTables,
   normalizeTextbookHeadingHierarchy,
+  parseMarkdownTableAlignments,
   splitHeadingLabelAndTitle,
   splitMarkdownIntoParagraphs,
+  splitMarkdownTableRow,
   insertTextBlockAdjacent,
   mapRenderedLineStartTokensToRawOffsets,
   mergeTextBlockWithNext,
@@ -109,6 +149,7 @@ import {
   restoreTextbookPackageFromFormatFix,
   serializeTextbookPackageForFormatFix,
   splitTextBlockAtOffset,
+  unifySplitMarkdownCallouts,
   updateFigureBlockLayout,
 } from './textbookLayout';
 import { toGeminiThinkingLevel } from '../../server/gemini';
@@ -763,7 +804,7 @@ test('SilenceAudioChunker waits at least 20s, refreshes silence timer while spea
   assert.equal(wav.size, 44 + 800 * 2);
 });
 
-test('SilenceAudioChunker defaults to 5s minPatchMs with 0.3s silence cut and 10s maxPatchMs micro-pause cut', () => {
+test('SilenceAudioChunker defaults to 30s minPatchMs with 0.3s silence cut and 45s maxPatchMs micro-pause cut', () => {
   const emitted: Array<{ durationMs: number }> = [];
   const chunker = new SilenceAudioChunker({
     sampleRate: TARGET_SAMPLE_RATE,
@@ -781,23 +822,23 @@ test('SilenceAudioChunker defaults to 5s minPatchMs with 0.3s silence cut and 10
     return buf;
   };
 
-  // A 0.5s pause at 3s must NOT cut before 5s minimum
-  for (let i = 0; i < 30; i++) chunker.push(makeFrame(100, 0.12));
+  // A 0.5s pause at 10s must NOT cut before 30s minimum
+  for (let i = 0; i < 100; i++) chunker.push(makeFrame(100, 0.12));
   for (let i = 0; i < 5; i++) chunker.push(makeFrame(100, 0.001));
   assert.equal(emitted.length, 0);
 
-  // Reach >5s, then 0.3s silence -> cuts patch #1
-  for (let i = 0; i < 20; i++) chunker.push(makeFrame(100, 0.12));
+  // Reach >30s, then 0.3s silence -> cuts patch #1
+  for (let i = 0; i < 200; i++) chunker.push(makeFrame(100, 0.12));
   for (let i = 0; i < 3; i++) chunker.push(makeFrame(100, 0.001));
   assert.equal(emitted.length, 1);
-  assert.ok(emitted[0].durationMs >= 5000);
+  assert.ok(emitted[0].durationMs >= 30000);
 
-  // Continuous speech past 10s maxPatchMs cuts on a 100ms micro-pause
-  for (let i = 0; i < 102; i++) chunker.push(makeFrame(100, 0.12));
+  // Continuous speech past 45s maxPatchMs cuts on a 100ms micro-pause
+  for (let i = 0; i < 452; i++) chunker.push(makeFrame(100, 0.12));
   assert.equal(emitted.length, 1);
   chunker.push(makeFrame(100, 0.001));
   assert.equal(emitted.length, 2);
-  assert.ok(emitted[1].durationMs >= 10000);
+  assert.ok(emitted[1].durationMs >= 45000);
 });
 
 test('inferFigureBoxLayout resolves left/right/center/full defaults from AI metadata or crop coordinates', () => {
@@ -2123,8 +2164,980 @@ test('GeminiKeyPool deduplicates keys and fails over sequentially across any non
   assert.equal(midStreamTried.length, 1);
 });
 
+test('muxOpusPacketsToWebm produces valid WebM EBML header, A_OPUS track, and multi-cluster output over 30s', () => {
+  const opusHead = buildOpusHead(16000, 1, 312);
+  assert.equal(opusHead.length, 19);
+  assert.equal(String.fromCharCode(...opusHead.slice(0, 8)), 'OpusHead');
 
+  // 1,600 x 20ms frames = 32s (crosses the 25s cluster boundary)
+  const frame = new Uint8Array([0xf8, 0xff, 0xfe]);
+  const packets = Array.from({ length: 1600 }, (_, i) => ({
+    data: frame,
+    timestampUs: i * 20_000,
+    durationUs: 20_000,
+  }));
 
+  const webm = muxOpusPacketsToWebm({
+    packets,
+    inputSampleRate: 16000,
+    channels: 1,
+    opusHead,
+  });
+
+  // EBML header magic 0x1A45DFA3
+  assert.deepEqual(Array.from(webm.slice(0, 4)), [0x1a, 0x45, 0xdf, 0xa3]);
+
+  const ascii = new TextDecoder('latin1').decode(webm);
+  assert.ok(ascii.includes('webm'));
+  assert.ok(ascii.includes('A_OPUS'));
+  assert.ok(ascii.includes('OpusHead'));
+
+  // Count Cluster element IDs (0x1F 0x43 0xB6 0x75) -> should split into 2 clusters for 32s
+  let clusterCount = 0;
+  for (let i = 0; i <= webm.length - 4; i++) {
+    if (
+      webm[i] === 0x1f &&
+      webm[i + 1] === 0x43 &&
+      webm[i + 2] === 0xb6 &&
+      webm[i + 3] === 0x75
+    ) {
+      clusterCount++;
+    }
+  }
+  assert.equal(clusterCount, 2);
+});
+
+test('encodeCompressedAudio falls back cleanly to WAV when AudioEncoder is unavailable, and onPcmChunk preserves 30s PCM patches', async () => {
+  const pcmEvents: Array<{ length: number; durationMs: number; sampleRate: number }> = [];
+  const chunker = new SilenceAudioChunker({
+    sampleRate: TARGET_SAMPLE_RATE,
+    onPcmChunk: (samples, durationMs, sampleRate) => {
+      pcmEvents.push({ length: samples.length, durationMs, sampleRate });
+    },
+  });
+
+  const makeFrame = (durationMs: number, amplitude: number) => {
+    const len = Math.round((durationMs / 1000) * TARGET_SAMPLE_RATE);
+    const buf = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      buf[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / TARGET_SAMPLE_RATE);
+    }
+    return buf;
+  };
+
+  for (let i = 0; i < 300; i++) chunker.push(makeFrame(100, 0.12));
+  for (let i = 0; i < 3; i++) chunker.push(makeFrame(100, 0.001));
+  assert.equal(pcmEvents.length, 1);
+  assert.equal(pcmEvents[0].sampleRate, TARGET_SAMPLE_RATE);
+  assert.ok(pcmEvents[0].durationMs >= 30000);
+
+  const upsampled = upsampleMonoPcm(makeFrame(10, 0.25), 16000, 48000);
+  assert.equal(upsampled.length, 480);
+
+  // In Node where WebCodecs AudioEncoder is absent, encodeCompressedAudio falls back to audio/wav
+  const fallbackBlob = await encodeCompressedAudio(makeFrame(100, 0.2), TARGET_SAMPLE_RATE);
+  assert.equal(fallbackBlob.type, 'audio/wav');
+  assert.equal(fallbackBlob.size, 44 + 1600 * 2);
+});
+
+test('PendingVoiceStore retains failed or interrupted voice chunks across reload until sent', async () => {
+  const store = createTestPendingVoiceStore();
+  const chatId = 'chat_voice_retry';
+  const recId = 'voice_123';
+  const blob0 = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm' });
+  const blob1 = new Blob([new Uint8Array([4, 5, 6])], { type: 'audio/webm' });
+
+  await store.saveChunk({
+    id: recId,
+    chatId,
+    preExistingDraft: 'Quick question:',
+    seq: 0,
+    blob: blob0,
+    durationMs: 30200,
+  });
+  await store.saveChunk({
+    id: recId,
+    chatId,
+    preExistingDraft: 'Quick question:',
+    seq: 1,
+    blob: blob1,
+    durationMs: 12400,
+  });
+
+  // Chunk 0 succeeds; chunk 1 fails due to offline error
+  await store.markChunkTranscribed(recId, 0, 'First part of my question');
+  await store.markChunkFailed(recId, 1, 'Network interrupted');
+
+  // Simulated reload: loadRecoverableForChat still returns the failed recording with chunk 0 text & chunk 1 blob
+  const recovered = await store.loadRecoverableForChat(chatId);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].status, 'failed');
+  assert.equal(recovered[0].lastError, 'Network interrupted');
+  assert.equal(recovered[0].chunks[0].transcript, 'First part of my question');
+  assert.equal(recovered[0].chunks[0].blob, null);
+  assert.ok(recovered[0].chunks[1].blob && recovered[0].chunks[1].blob.size === 3);
+  assert.equal(formatVoiceDurationShort(recovered[0].totalDurationMs), '43s');
+
+  // Simulate retry completing chunk 1, then deleting ONLY after actual send
+  await store.markChunkTranscribed(recId, 1, 'and second part.');
+  const ready = await store.getRecording(recId);
+  assert.ok(ready);
+  const combined = buildTranscriptFromRecording(ready);
+  assert.equal(combined.hasPendingAudio, false);
+  assert.equal(combined.spokenText, 'First part of my question and second part.');
+  assert.equal(combined.fullText, 'Quick question: First part of my question and second part.');
+
+  // Simulate reload before send completes (e.g., transcribing interrupted mid-send): stays recoverable
+  await store.setStatus(recId, 'transcribing');
+  const interrupted = await store.loadRecoverableForChat(chatId);
+  assert.equal(interrupted.length, 1);
+  assert.equal(interrupted[0].status, 'failed');
+
+  // Deleted once actually sent
+  await store.delete(recId);
+  const afterSend = await store.loadRecoverableForChat(chatId);
+  assert.equal(afterSend.length, 0);
+});
+
+test('assembleContextPrompt explains live in-app Notepad access and keeps exact Notes section header', () => {
+  const assembled = assembleContextPrompt({
+    memory: createEmptyMemory(100),
+    note: { title: '', body: 'جدول تناوبی عناصر (Periodic Table)', tags: [], updatedAt: 200 },
+    messages: [{ id: 'u1', role: 'user', content: 'What did I write in my notepad?', createdAt: 300 }],
+  });
+
+  assert.ok(assembled.systemPrompt.includes('## Live In-App Workspace Panels'));
+  assert.ok(assembled.systemPrompt.includes('## Notes for this conversation\nجدول تناوبی عناصر (Periodic Table)'));
+});
+
+test('isPrivateOrReservedIp and assertPublicHttpUrl block internal/SSRF targets and allow public URLs', async () => {
+  // Blocked IPv4 & IPv6 literals
+  for (const blockedIp of [
+    '127.0.0.1',
+    '10.0.0.5',
+    '172.16.4.2',
+    '192.168.1.1',
+    '169.254.169.254',
+    '100.64.0.1',
+    '0.0.0.0',
+    '::1',
+    'fe80::1',
+    'fc00::1',
+    '::ffff:127.0.0.1',
+    '::ffff:7f00:1',
+    '::ffff:169.254.169.254',
+  ]) {
+    assert.equal(isPrivateOrReservedIp(blockedIp), true, `Expected ${blockedIp} to be blocked`);
+  }
+
+  // Public IPv4 & IPv6 literals
+  for (const publicIp of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111']) {
+    assert.equal(isPrivateOrReservedIp(publicIp), false, `Expected ${publicIp} to be allowed`);
+  }
+
+  // Hostname & DNS validation
+  await assert.rejects(() => assertPublicHttpUrl('http://localhost:3000/secret'));
+  await assert.rejects(() => assertPublicHttpUrl('http://metadata.google.internal/computeMetadata/v1/'));
+  await assert.rejects(() => assertPublicHttpUrl('http://169.254.169.254/latest/meta-data/'));
+  await assert.rejects(() => assertPublicHttpUrl('http://[::1]:8080/admin'));
+  await assert.rejects(() => assertPublicHttpUrl('ftp://example.com/file.pdf'));
+  await assert.rejects(() => assertPublicHttpUrl('https://user:pass@example.com/'));
+
+  // Blocks hostname whose DNS resolves to a private IP (DNS rebinding / internal alias)
+  await assert.rejects(() =>
+    assertPublicHttpUrl('https://internal-alias.example.com/article', async () => [
+      { address: '127.0.0.1' },
+    ])
+  );
+
+  // Allows valid public hostname resolving to public IP
+  const allowed = await assertPublicHttpUrl('https://en.wikipedia.org/wiki/Bohr_effect', async () => [
+    { address: '208.80.154.224' },
+  ]);
+  assert.equal(allowed.href, 'https://en.wikipedia.org/wiki/Bohr_effect');
+});
+
+test('checkInternetForRecording blocks recording when offline and passes when internet probe succeeds', async () => {
+  let fetchCalls = 0;
+  const navOffline = await checkInternetForRecording({
+    isNavigatorOnline: () => false,
+    fetchFn: (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ ok: true, online: true }), { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.equal(navOffline.online, false);
+  assert.match(navOffline.error || '', /internet/i);
+  assert.equal(fetchCalls, 0);
+
+  const serverOffline = await checkInternetForRecording({
+    isNavigatorOnline: () => true,
+    fetchFn: (async () =>
+      new Response(
+        JSON.stringify({ ok: false, online: false, error: 'Internet unreachable.' }),
+        { status: 503 }
+      )) as typeof fetch,
+  });
+  assert.equal(serverOffline.online, false);
+  assert.equal(serverOffline.error, 'Internet unreachable.');
+
+  const networkError = await checkInternetForRecording({
+    isNavigatorOnline: () => true,
+    fetchFn: (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch,
+  });
+  assert.equal(networkError.online, false);
+  assert.match(networkError.error || '', /internet/i);
+
+  const onlineRes = await checkInternetForRecording({
+    isNavigatorOnline: () => true,
+    fetchFn: (async () =>
+      new Response(JSON.stringify({ ok: true, online: true }), { status: 200 })) as typeof fetch,
+  });
+  assert.deepEqual(onlineRes, { online: true });
+});
+
+test('SilenceAudioChunker captures quiet speech over ambient noise floor and PendingVoiceStore keeps blobs on empty transcript', async () => {
+  const emitted: Array<{ durationMs: number }> = [];
+  const chunker = new SilenceAudioChunker({
+    sampleRate: TARGET_SAMPLE_RATE,
+    onChunk: (_blob, durationMs) => {
+      emitted.push({ durationMs });
+    },
+  });
+
+  const makeFrame = (durationMs: number, amplitude: number) => {
+    const len = Math.round((durationMs / 1000) * TARGET_SAMPLE_RATE);
+    const buf = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      buf[i] = amplitude * Math.sin((2 * Math.PI * 320 * i) / TARGET_SAMPLE_RATE);
+    }
+    return buf;
+  };
+
+  // Ambient room hum + soft voice (amplitude 0.0045 -> RMS ~0.0032) must still flush cleanly on stop
+  for (let i = 0; i < 6; i++) chunker.push(makeFrame(100, 0.0018));
+  for (let i = 0; i < 8; i++) chunker.push(makeFrame(100, 0.0045));
+  chunker.flush();
+  assert.equal(emitted.length, 1);
+  assert.ok(emitted[0].durationMs >= 800);
+
+  // Empty transcript retains audio blob for Resend voice retry across reloads; non-empty clears it
+  const store = createTestPendingVoiceStore();
+  const recId = 'voice_empty_retry';
+  await store.saveChunk({
+    id: recId,
+    chatId: 'chat_1',
+    preExistingDraft: '',
+    seq: 0,
+    blob: new Blob([new Uint8Array([10, 20, 30, 40])], { type: 'audio/wav' }),
+    durationMs: 2400,
+  });
+
+  await store.markChunkTranscribed(recId, 0, '   ');
+  await store.setStatus(recId, 'failed', 'Empty transcript');
+  const recovered = await store.loadRecoverableForChat('chat_1');
+  assert.equal(recovered.length, 1);
+  assert.ok(recovered[0].chunks[0].blob && recovered[0].chunks[0].blob.size === 4);
+
+  await store.markChunkTranscribed(recId, 0, 'Hello tutor');
+  const updated = await store.getRecording(recId);
+  assert.equal(updated?.chunks[0].blob, null);
+  assert.equal(updated?.chunks[0].transcript, 'Hello tutor');
+});
+
+test('diagramLayout detects Unicode/ASCII box diagrams, trees, fenced diagram languages, and flowchains without misclassifying Markdown tables', () => {
+  const unicodeDiagram = [
+    'Circuit overview:',
+    '┌─────────┐     ┌─────────┐',
+    '│ Battery │────▶│  PMIC   │',
+    '└─────────┘     └─────────┘',
+    'End note.',
+  ];
+  assert.equal(matchUnfencedDiagramBlock(unicodeDiagram, 0), -1);
+  assert.equal(matchUnfencedDiagramBlock(unicodeDiagram, 1), 4);
+
+  const asciiBox = [
+    '  +-------+     +--------+',
+    '  | 220V  | --> | 5V DC  |',
+    '  +-------+     +--------+',
+  ];
+  assert.equal(matchUnfencedDiagramBlock(asciiBox, 0), 3);
+  assert.equal(isBoxDrawingLine(asciiBox[0]), true);
+
+  const dirTree = [
+    'src/',
+    '├── components/',
+    '│   └── TextbookTab.tsx',
+    '└── utils/',
+  ];
+  assert.equal(matchUnfencedDiagramBlock(dirTree, 1), 4);
+
+  // Markdown table must NEVER be classified as an unfenced ASCII diagram
+  const mdTable = [
+    '| وضعیت مدار | مقاومت | جریان |',
+    '| :--- | :--- | :--- |',
+    '| مدار باز | بی‌نهایت | صفر |',
+  ];
+  assert.equal(matchUnfencedDiagramBlock(mdTable, 0), -1);
+
+  assert.equal(isDiagramCodeLanguage('diagram'), true);
+  assert.equal(isDiagramCodeLanguage('mermaid'), true);
+  assert.equal(isDiagramCodeLanguage('flowchart'), true);
+  assert.equal(isDiagramCodeLanguage('circuit'), true);
+  assert.equal(isDiagramCodeLanguage('typescript'), false);
+
+  assert.equal(
+    parseStandaloneFlowchainDiagram('[220V AC] --> [Adapter] --> [5V DC]'),
+    '220V AC -> Adapter -> 5V DC'
+  );
+  assert.equal(
+    parseStandaloneFlowchainDiagram('Battery (3.8V) -> PMIC <-> SoC'),
+    'Battery (3.8V) -> PMIC ↔ SoC'
+  );
+  assert.equal(
+    parseStandaloneFlowchainDiagram('- Bullet -> not a standalone diagram'),
+    null
+  );
+  assert.equal(
+    parseStandaloneFlowchainDiagram('In physics -> electrons move to positive.'),
+    null
+  );
+});
+
+test('hyphenated section headings and multiline textbook pastes preserve structure, indentation, and newlines', () => {
+  assert.deepEqual(splitHeadingLabelAndTitle('۱-۱. ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود'), {
+    label: '۱-۱',
+    title: 'ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود',
+    tierHint: 2,
+  });
+  assert.deepEqual(splitHeadingLabelAndTitle('1-2. Four Golden Concepts'), {
+    label: '1-2',
+    title: 'Four Golden Concepts',
+    tierHint: 2,
+  });
+
+  const samplePaste = [
+    'فصل ۱: مبانی الکترونیک و منطق سیستم‌های دیجیتال',
+    '',
+    'هدف این فصل: پیش از آنکه حتی یک پیچ از گوشی را باز کنید،',
+    'باید بدانید داخل یک گوشی هوشمند دقیقاً چه خبر است.',
+    '',
+    '۱-۱. ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود',
+    '',
+    '  - دو حقیقت بسیار مهم درباره ولتاژ:',
+    '    1.  ولتاژ همیشه نسبی است.',
+    '        ادامه توضیح بند اول.',
+    '    2.  ولتاژ می‌تواند بدون جریان وجود داشته باشد.',
+    '',
+    '    ┌────────┐',
+    '    │ Input  │',
+    '┌───┴────────┴───┐',
+    '│   Processor    │',
+    '└────────────────┘',
+    '',
+    '| وضعیت مدار | میزان مقاومت | معنای واقعی |',
+    '| :--- | :--- | :--- |',
+    '| **۱. سالم** | متعادل | عادی\\! |',
+  ].join('\n');
+
+  const chunks = splitMarkdownIntoParagraphs(samplePaste);
+  assert.equal(chunks.length, 6);
+  assert.equal(chunks[0], 'فصل ۱: مبانی الکترونیک و منطق سیستم‌های دیجیتال');
+  assert.ok(chunks[1].includes('\n'));
+  assert.equal(chunks[2], '۱-۱. ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود');
+  assert.ok(chunks[3].includes('    1.  ولتاژ همیشه نسبی است.\n        ادامه توضیح بند اول.'));
+  // Leading alignment spaces on the first line of the box-drawing diagram stay intact
+  assert.ok(chunks[4].startsWith('    ┌────────┐'));
+  assert.ok(chunks[5].startsWith('| وضعیت مدار |'));
+});
+
+test('contextual document direction keeps bilingual headings and numbered items consistently aligned in RTL and LTR textbooks', () => {
+  const persianDoc = [
+    '# فصل ۱ — مبانی الکترونیک',
+    'تمام قطعات روی مادربرد موبایل از ترکیب سه گروه ماده ساخته شده‌اند:',
+    '1. **رساناها (Conductors):**',
+    'موادی که الکترون‌های بیرونی آن‌ها خیلی سست به اتم چسبیده‌اند.',
+    '2. **نارساناها یا عایق‌ها (Insulators):**',
+    'موادی که اجازه عبور جریان را نمی‌دهند.',
+    '3. **نیمه‌رساناها (Semiconductors):**',
+    'اینجاست که جادوی دنیای دیجیتال اتفاق می‌افتد.',
+  ].join('\n\n');
+
+  const persianDir = detectDocumentDirection(persianDoc);
+  assert.equal(persianDir, 'rtl');
+  assert.equal(resolveContextualDirection('رساناها (Conductors):', persianDir, { anchorShortLabelsToDocDir: true }), 'rtl');
+  assert.equal(resolveContextualDirection('نارساناها یا عایق‌ها (Insulators):', persianDir, { anchorShortLabelsToDocDir: true }), 'rtl');
+  assert.equal(resolveContextualDirection('نیمه‌رساناها (Semiconductors):', persianDir, { anchorShortLabelsToDocDir: true }), 'rtl');
+  // Even English-first parenthetical labels inside a Persian textbook stay on the RTL rail when Persian or short labels appear
+  assert.equal(resolveContextualDirection('Semiconductors (نیمه‌رساناها):', persianDir, { anchorShortLabelsToDocDir: true }), 'rtl');
+  assert.equal(resolveContextualDirection('ESD Protection', persianDir, { anchorShortLabelsToDocDir: true }), 'rtl');
+  // A full multi-sentence English paragraph inside a Persian document still aligns LTR cleanly
+  assert.equal(
+    resolveContextualDirection(
+      'All integrated circuits and mobile processors are built using doped silicon semiconductors.',
+      persianDir
+    ),
+    'ltr'
+  );
+
+  const englishDoc = [
+    '# Chapter 1 — Electronics Fundamentals',
+    'All smartphone motherboard components are fabricated from three classes of materials:',
+    '1. **Conductors (رساناها):**',
+    'Materials whose outer electrons move freely.',
+    '2. **Insulators (نارساناها یا عایق‌ها):**',
+    'Materials that block current flow.',
+    '3. **Semiconductors (نیمه‌رساناها):**',
+    'Silicon can act as either conductor or insulator.',
+  ].join('\n\n');
+
+  const englishDir = detectDocumentDirection(englishDoc);
+  assert.equal(englishDir, 'ltr');
+  assert.equal(resolveContextualDirection('Conductors (رساناها):', englishDir, { anchorShortLabelsToDocDir: true }), 'ltr');
+  assert.equal(resolveContextualDirection('Insulators (نارساناها یا عایق‌ها):', englishDir, { anchorShortLabelsToDocDir: true }), 'ltr');
+  assert.equal(resolveContextualDirection('Semiconductors (نیمه‌رساناها):', englishDir, { anchorShortLabelsToDocDir: true }), 'ltr');
+
+  // Pathway layout detection remains unaffected
+  assert.equal(detectDominantDirection('ATP -> ADP -> AMP', 'ltr'), 'ltr');
+});
+
+test('unifySplitMarkdownCallouts and block/package normalization keep callout titles and bodies unified inside a single card', () => {
+  // Case 1: Gemini emitted two separate blockquote runs across a blank line
+  const splitQuoteBoxes = [
+    '> **نکته طلایی تعمیرکار:**',
+    '',
+    '> تمام تراشه‌ها، پردازنده‌ها و قطعات هوشمند موبایل از «نیمه‌رساناها» ساخته شده‌اند.',
+    '',
+    '> [!TIP] **نکته طلایی تعمیرکار:**',
+    '',
+    '> گرمای بیش از حد باعث سوختن تراشه می‌شود.',
+  ].join('\n');
+
+  const unified = unifySplitMarkdownCallouts(splitQuoteBoxes);
+  const paragraphs = splitMarkdownIntoParagraphs(unified);
+  assert.equal(paragraphs.length, 2);
+  assert.equal(
+    paragraphs[0],
+    '> **نکته طلایی تعمیرکار:**\n>\n> تمام تراشه‌ها، پردازنده‌ها و قطعات هوشمند موبایل از «نیمه‌رساناها» ساخته شده‌اند.'
+  );
+  assert.equal(
+    paragraphs[1],
+    '> [!TIP] **نکته طلایی تعمیرکار:**\n>\n> گرمای بیش از حد باعث سوختن تراشه می‌شود.'
+  );
+
+  // Case 2: Callout header in `>` separated from an unquoted prose paragraph right below it
+  const headerPlusPlainProse = [
+    '> [!TIP] **Pro Tip:**',
+    '',
+    'Always monitor hot-air rework temperature around modern BGA chips.',
+    '',
+    '## Next Topic',
+  ].join('\n');
+  const unifiedProse = splitMarkdownIntoParagraphs(headerPlusPlainProse);
+  assert.equal(unifiedProse.length, 2);
+  assert.equal(
+    unifiedProse[0],
+    '> [!TIP] **Pro Tip:**\n>\n> Always monitor hot-air rework temperature around modern BGA chips.'
+  );
+  assert.equal(unifiedProse[1], '## Next Topic');
+
+  // Case 3: Existing split TextbookConvertedBlock array merges via normalizeTextbookHeadingHierarchy
+  const normalizedBlocks = normalizeTextbookHeadingHierarchy([
+    { id: 'b1', type: 'text', pageNumber: 1, content: '> **نکته طلایی تعمیرکار:**' },
+    {
+      id: 'b2',
+      type: 'text',
+      pageNumber: 1,
+      content: '> تمام تراشه‌ها و پردازنده‌ها از نیمه‌رسانا ساخته شده‌اند.',
+    },
+    { id: 'b3', type: 'text', pageNumber: 1, content: '### یک اشاره کوتاه به الکتریسیته ساکن (ESD)' },
+  ]);
+  assert.equal(normalizedBlocks.length, 2);
+  assert.equal(
+    normalizedBlocks[0].content,
+    '> **نکته طلایی تعمیرکار:**\n>\n> تمام تراشه‌ها و پردازنده‌ها از نیمه‌رسانا ساخته شده‌اند.'
+  );
+
+  // Case 4: parseAnalyzedMarkdownWithImageBoxes keeps a split tip header + body as a single text block
+  const analyzedBlocks = parseAnalyzedMarkdownWithImageBoxes(
+    '> **نکته طلایی تعمیرکار:**\n\n> کنترل حرارت در تعمیرات موبایل حیاتی است.'
+  );
+  assert.equal(analyzedBlocks.length, 1);
+  assert.equal(analyzedBlocks[0].type, 'text');
+  assert.ok(analyzedBlocks[0].content?.includes('نکته طلایی تعمیرکار'));
+  assert.ok(analyzedBlocks[0].content?.includes('کنترل حرارت در تعمیرات موبایل حیاتی است.'));
+});
+
+test('transcribeWithRetry recovers across transient network drops, proxy HTML/502 responses, and offline recovery with health warm-up', async () => {
+  const audioBlob = new Blob([new Uint8Array([1, 2, 3, 4, 5, 6])], { type: 'audio/webm' });
+  const calls: string[] = [];
+  const attemptLogs: Array<{ attempt: number; willRetry: boolean; msg: string }> = [];
+  let online = true;
+  let waitOnlineCalls = 0;
+
+  let transcribeAttempt = 0;
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.startsWith('/api/health?ping=1')) {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    assert.equal(url, '/api/ai/transcribe');
+    assert.equal(init?.method, 'POST');
+    assert.ok(init?.body instanceof FormData, 'should send fresh FormData on every retry');
+
+    transcribeAttempt += 1;
+    if (transcribeAttempt === 1) {
+      // Simulate mid-stream network drop & temporarily offline browser
+      online = false;
+      throw new TypeError('Failed to fetch');
+    }
+    if (transcribeAttempt === 2) {
+      // Simulate proxy 502 Bad Gateway returning an HTML error page
+      return new Response('<html><body>502 Bad Gateway</body></html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (transcribeAttempt === 3) {
+      // Simulate proxy returning 200 HTML splash/interrupted response
+      return new Response('<html>Bad Proxy</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return new Response(JSON.stringify({ text: 'Hello recovered voice' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const result = await transcribeWithRetry({
+    blob: audioBlob,
+    filename: 'chunk-0.webm',
+    previousTranscript: 'Prior context',
+    retryDelaysMs: [1, 1, 1, 1],
+    sleepFn: async () => {},
+    isNavigatorOnline: () => online,
+    waitForOnlineFn: async () => {
+      waitOnlineCalls += 1;
+      online = true;
+      return true;
+    },
+    fetchFn: mockFetch,
+    onAttemptFailed: (info) => {
+      attemptLogs.push({
+        attempt: info.attempt,
+        willRetry: info.willRetry,
+        msg: info.error.message,
+      });
+    },
+  });
+
+  assert.equal(result.text, 'Hello recovered voice');
+  assert.equal(waitOnlineCalls, 1, 'should wait for navigator online before retrying when offline');
+  assert.equal(attemptLogs.length, 3);
+  assert.ok(attemptLogs.every((entry) => entry.willRetry === true));
+  const healthPings = calls.filter((c) => c.startsWith('/api/health?ping=1'));
+  assert.equal(healthPings.length, 3, 'should warm up HTTP connection via /api/health?ping=1 before each retry');
+});
+
+test('transcribeWithRetry fails immediately on permanent API key errors without retrying', async () => {
+  const audioBlob = new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' });
+  let fetchCalls = 0;
+
+  const mockFetch = (async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ error: 'GEMINI_API_KEY is not configured in Settings > Secrets' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(
+    transcribeWithRetry({
+      blob: audioBlob,
+      retryDelaysMs: [1, 1, 1],
+      sleepFn: async () => {},
+      fetchFn: mockFetch,
+    }),
+    /GEMINI_API_KEY/
+  );
+  assert.equal(fetchCalls, 1, 'permanent configuration error must fail fast on attempt 1');
+});
+
+test('Markdown tables normalize across blank lines, split blocks, blockquotes, smart dashes, and inline math pipes without merging distinct tables', () => {
+  // Exact failure pattern from broken Persian textbook table (blank line between every row)
+  const brokenTable = [
+    'بر اساس همین یک قانون، کل وضعیت‌ها در یکی از چهار حالت زیر قرار می‌گیرد:',
+    '',
+    '| وضعیت مدار | میزان مقاومت مسیر ($R$) | رفتار جریان ($I$) | وضعیت ولتاژ ($V$) | معنای واقعی در تعمیرات موبایل |',
+    '',
+    '| :--- | :--- | :--- | :--- | :--- |',
+    '',
+    '| ۱. مدار سالم (Normal) | مشخص و متعادل | متعادل و کنترل‌شده | ثابت و پایدار | قطعه کارش را انجام می‌دهد. |',
+    '',
+    '| ۲. مدار باز (Open Circuit) | بی‌نهایت زیاد | صفر | پشت محل قطعی هست | مثل سیم بریده. |',
+    '',
+    'نکته طلایی تعمیرکار: تمام تراشه‌ها حساس‌اند.',
+  ].join('\n');
+
+  const chunks = splitMarkdownIntoParagraphs(brokenTable);
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[1].split('\n').length, 4, 'table must remain one contiguous 4-line block');
+  assert.ok(isMarkdownTableSeparatorLine(chunks[1].split('\n')[1]));
+  assert.equal(chunks[2], 'نکته طلایی تعمیرکار: تمام تراشه‌ها حساس‌اند.');
+
+  // Two distinct tables separated by a blank line must stay two separate tables even when rows inside each had blank lines
+  const twoTables = [
+    '| Col A | Col B |',
+    '',
+    '| :--- | :---: |',
+    '',
+    '| 1 | 2 |',
+    '',
+    '| Col C | Col D |',
+    '',
+    '| :--- | ---: |',
+    '',
+    '| 3 | 4 |',
+  ].join('\n');
+  const twoChunks = splitMarkdownIntoParagraphs(twoTables);
+  assert.equal(twoChunks.length, 2);
+  assert.equal(twoChunks[0], '| Col A | Col B |\n| :--- | :---: |\n| 1 | 2 |');
+  assert.equal(twoChunks[1], '| Col C | Col D |\n| :--- | ---: |\n| 3 | 4 |');
+
+  // Reunite already-saved row-by-row TextbookConvertedBlock items automatically
+  const splitBlocks = normalizeTextbookHeadingHierarchy([
+    { id: 'b0', type: 'text', pageNumber: 1, content: '| وضعیت | مقاومت |' },
+    { id: 'b1', type: 'text', pageNumber: 1, content: '| :--- | :--- |' },
+    { id: 'b2', type: 'text', pageNumber: 1, content: '| سالم | نرمال |' },
+    { id: 'b3', type: 'text', pageNumber: 1, content: '| باز | بی‌نهایت |' },
+    { id: 'b4', type: 'text', pageNumber: 1, content: '| بعدی | جدول دو |' },
+    { id: 'b5', type: 'text', pageNumber: 1, content: '| :--- | :--- |' },
+    { id: 'b6', type: 'text', pageNumber: 1, content: '| مقدار | X |' },
+  ]);
+  assert.equal(splitBlocks.length, 2, 'must reunite into two separate table blocks');
+  assert.equal(splitBlocks[0].content, '| وضعیت | مقاومت |\n| :--- | :--- |\n| سالم | نرمال |\n| باز | بی‌نهایت |');
+  assert.equal(splitBlocks[1].content, '| بعدی | جدول دو |\n| :--- | :--- |\n| مقدار | X |');
+
+  // Direct mergeSplitTableBlocks also merges when user blurs an edit next to split rows
+  const reassembled = mergeSplitTableBlocks([
+    { id: 't1', type: 'text', pageNumber: 0, content: '| A | B |' },
+    { id: 't2', type: 'text', pageNumber: 0, content: '| --- | --- |' },
+    { id: 't3', type: 'text', pageNumber: 0, content: '| 1 | 2 |' },
+  ]);
+  assert.equal(reassembled.length, 1);
+
+  // Respects smart dashes, math pipes, inline code pipes, escaped pipes, and alignments
+  assert.equal(isMarkdownTableSeparatorLine('| :— | :—: | —: |'), true);
+  assert.deepEqual(parseMarkdownTableAlignments('| :--- | :---: | ---: |'), ['start', 'center', 'right']);
+  assert.deepEqual(
+    splitMarkdownTableRow('| $|V|$ | `a | b` | X \\| Y |'),
+    ['$|V|$', '`a | b`', 'X | Y']
+  );
+
+  // Preserves blank-line tables inside > callouts
+  const boxedTable = normalizeMarkdownTables('> [!KEY] مقایسه\n>\n> | A | B |\n>\n> | :--- | :--- |\n>\n> | 1 | 2 |');
+  assert.equal(boxedTable, '> [!KEY] مقایسه\n>\n> | A | B |\n> | :--- | :--- |\n> | 1 | 2 |');
+});
+
+test('semantic formatting variants distinguish headings and callouts across Persian and English textbooks', () => {
+  // Heading classification (# -> hero, ## -> section/summary/quiz, ### -> pillar/aside/topic, #### -> minor)
+  assert.equal(classifyHeadingVariant(1, 'فصل ۱ — مبانی الکترونیک'), 'hero');
+  assert.equal(classifyHeadingVariant(2, '۱-۱ — ماهیت الکتریسیته'), 'section');
+  assert.equal(classifyHeadingVariant(2, '۱-۸. جمع‌بندی طلایی'), 'summary');
+  assert.equal(classifyHeadingVariant(2, '۱-۹. ایستگاه گفتگو و خودآزمایی'), 'quiz');
+  assert.equal(classifyHeadingVariant(2, 'Chapter Summary & Review'), 'summary');
+  assert.equal(classifyHeadingVariant(2, 'Self-Check Quiz & Discussion'), 'quiz');
+  assert.equal(classifyHeadingVariant(3, '۱. ولتاژ (Voltage - V)'), 'pillar');
+  assert.equal(classifyHeadingVariant(3, 'یک نکته کوچک اما نجات‌بخش درباره جهت جریان:'), 'aside');
+  assert.equal(classifyHeadingVariant(3, 'جریان متناوب (AC) در مقابل جریان مستقیم (DC)'), 'topic');
+  assert.equal(classifyHeadingVariant(4, 'جزئیات فرعی'), 'minor');
+
+  // Callout auto-classification for untagged & tagged blockquotes
+  assert.equal(classifyCalloutVariantFromText('**هدف این فصل:** پیش از آنکه پیچ را باز کنید...'), 'goal');
+  assert.equal(classifyCalloutVariantFromText('نکته طلایی تعمیرکار: تمام تراشه‌ها حساس‌اند.'), 'tip');
+  assert.equal(classifyCalloutVariantFromText('$$I = \\frac{V}{R}$$'), 'formula');
+  assert.equal(classifyCalloutVariantFromText('جمع‌بندی: هر سه کمیت به هم وابسته‌اند.'), 'summary');
+  assert.equal(classifyCalloutVariantFromText('### فعالیت ۱ — تشریح قلب گوسفند'), 'activity');
+  assert.equal(classifyCalloutVariantFromText('تذکر مهم: هرگز بدون محافظ دست نزنید.'), 'trap');
+  assert.equal(classifyCalloutVariantFromText('### واژه‌شناسی — تاجی (Coronary)'), 'vocab');
+  assert.equal(classifyCalloutVariantFromText('A quote without any special keyword.'), 'quote');
+  assert.equal(classifyCalloutVariantFromText('Anything', 'FORMULA'), 'formula');
+  assert.equal(classifyCalloutVariantFromText('Anything', 'GOAL'), 'goal');
+
+  assert.equal(
+    classifyBoxGroupVariant(['نکته طلایی تعمیرکار:', 'کنترل حرارت حیاتی است.'], 'quote'),
+    'tip'
+  );
+  assert.equal(classifyBoxGroupVariant(['Plain text'], 'trap'), 'trap');
+});
+
+test('computeTextbookBlockHierarchy and Tab/Double-Enter keyboard navigation manage hierarchy cleanly', () => {
+  // Cross-block hierarchy scope rail tracking (# -> ## -> ### -> #### and quiz section detection)
+  const blocks = [
+    { id: 'b0', type: 'text' as const, pageNumber: 1, content: '# فصل ۱ — مبانی الکترونیک' },
+    { id: 'b1', type: 'text' as const, pageNumber: 1, content: '## ۱-۱ — ماهیت الکتریسیته' },
+    { id: 'b2', type: 'text' as const, pageNumber: 1, content: 'متن زیر بخش ۱-۱.' },
+    { id: 'b3', type: 'text' as const, pageNumber: 1, content: '### جریان متناوب (AC)' },
+    { id: 'b4', type: 'text' as const, pageNumber: 1, content: '#### نکته زیرمجموعه' },
+    { id: 'b5', type: 'text' as const, pageNumber: 1, content: 'متن عمیق‌تر در سطح ۴.' },
+    { id: 'b6', type: 'text' as const, pageNumber: 1, content: '## ۱-۹. ایستگاه گفتگو و خودآزمایی' },
+    { id: 'b7', type: 'text' as const, pageNumber: 1, content: '۱. سوال اول را تحلیل کنید؟' },
+    { id: 'b8', type: 'text' as const, pageNumber: 2, content: '# فصل ۲ — مدارهای قدرت' },
+    { id: 'b9', type: 'text' as const, pageNumber: 2, content: 'مقدمه فصل جدید.' },
+  ];
+
+  const scopes = computeTextbookBlockHierarchy(blocks);
+  assert.deepEqual(scopes[0], { activeTiers: [], isQuizSection: false });
+  assert.deepEqual(scopes[1], { activeTiers: [], isQuizSection: false });
+  assert.deepEqual(scopes[2], { activeTiers: ['h2'], isQuizSection: false });
+  assert.deepEqual(scopes[3], { activeTiers: ['h2'], isQuizSection: false });
+  assert.deepEqual(scopes[4], { activeTiers: ['h2', 'h3'], isQuizSection: false });
+  assert.deepEqual(scopes[5], { activeTiers: ['h2', 'h3', 'h4'], isQuizSection: false });
+  assert.deepEqual(scopes[6], { activeTiers: [], isQuizSection: true });
+  assert.deepEqual(scopes[7], { activeTiers: ['h2'], isQuizSection: true });
+  assert.deepEqual(scopes[8], { activeTiers: [], isQuizSection: false });
+  assert.deepEqual(scopes[9], { activeTiers: [], isQuizSection: false });
+
+  // Tab & Shift+Tab step headings in order (# -> ## -> ### -> ####) and back
+  const hTab1 = applyHierarchyTabKey('# عنوان بخش', 5, 5, false);
+  assert.equal(hTab1.value, '## عنوان بخش');
+  assert.equal(hTab1.selectionStart, 6);
+  const hTab2 = applyHierarchyTabKey(hTab1.value, hTab1.selectionStart, hTab1.selectionEnd, false);
+  assert.equal(hTab2.value, '### عنوان بخش');
+  const hShift = applyHierarchyTabKey(hTab2.value, hTab2.selectionStart, hTab2.selectionEnd, true);
+  assert.equal(hShift.value, '## عنوان بخش');
+
+  // Tab indents sub-text 4 spaces and splitMarkdownIntoParagraphs preserves leading 4-space subtext
+  const subTab = applyHierarchyTabKey('توضیح زیرمجموعه', 0, 0, false);
+  assert.equal(subTab.value, '    توضیح زیرمجموعه');
+  const parsedSub = splitMarkdownIntoParagraphs(subTab.value);
+  assert.equal(parsedSub[0], '    توضیح زیرمجموعه');
+
+  // Enter #1 inside indented subtext continues indentation; Double Enter breaks out to root
+  const enter1 = applyHierarchyEnterKey('    خط اول توضیح', 16, 16);
+  assert.ok(enter1);
+  assert.equal(enter1.value, '    خط اول توضیح\n    ');
+  const enter2 = applyHierarchyEnterKey(enter1.value, enter1.selectionStart, enter1.selectionEnd);
+  assert.ok(enter2);
+  assert.equal(enter2.value, '    خط اول توضیح\n\n');
+
+  // Double Enter inside nested list item (`    - `) steps out to parent level first, then root
+  const nestedListEnter1 = applyHierarchyEnterKey('- آیتم اصلی\n    - زیرآیتم', 25, 25);
+  assert.ok(nestedListEnter1);
+  assert.equal(nestedListEnter1.value, '- آیتم اصلی\n    - زیرآیتم\n    - ');
+  const nestedListOut1 = applyHierarchyEnterKey(
+    nestedListEnter1.value,
+    nestedListEnter1.selectionStart,
+    nestedListEnter1.selectionEnd
+  );
+  assert.ok(nestedListOut1);
+  assert.equal(nestedListOut1.value, '- آیتم اصلی\n    - زیرآیتم\n');
+
+  // Double Enter inside top-level list item (`- `) or quote (`> `) breaks out cleanly
+  const quoteEnter1 = applyHierarchyEnterKey('> نکته مهم', 10, 10);
+  assert.ok(quoteEnter1);
+  assert.equal(quoteEnter1.value, '> نکته مهم\n> ');
+  const quoteEnter2 = applyHierarchyEnterKey(
+    quoteEnter1.value,
+    quoteEnter1.selectionStart,
+    quoteEnter1.selectionEnd
+  );
+  assert.ok(quoteEnter2);
+  assert.equal(quoteEnter2.value, '> نکته مهم\n\n');
+
+  // Format-fix round-trip preserves [!GOAL], [!TIP], [!FORMULA], [!SUMMARY], and nested indentation
+  let seq = 0;
+  const orig = [
+    {
+      id: 'orig_1',
+      type: 'text' as const,
+      pageNumber: 1,
+      content: 'هدف این فصل: شناخت مدار.\n\n۱. جریان ($I$):\n    توضیح فرعی زیرمجموعه.\n\n$$I = \\frac{V}{R}$$',
+    },
+  ];
+  const { figureMap } = serializeTextbookPackageForFormatFix(orig);
+  const formatted = [
+    '> [!GOAL] هدف این فصل',
+    '> شناخت مدار.',
+    '',
+    '1. جریان ($I$):',
+    '    توضیح فرعی زیرمجموعه.',
+    '',
+    '> [!FORMULA] قانون اہم',
+    '> $$I = \\frac{V}{R}$$',
+  ].join('\n');
+  const restored = restoreTextbookPackageFromFormatFix(formatted, orig, figureMap, () => `r_${++seq}`);
+  assert.ok(restored.some((b) => b.content?.includes('[!GOAL]')));
+  assert.ok(restored.some((b) => b.content?.includes('    توضیح فرعی زیرمجموعه.')));
+  assert.ok(restored.some((b) => b.content?.includes('[!FORMULA]')));
+});
+
+test('classifyTextBlockHeadingMeta and buildHierarchyTree nest continuous section/subsection/minor scopes and match variants', () => {
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('# فصل ۱: مبانی الکترونیک'),
+    { level: 1, variant: 'hero' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('## ۱-۴. برق AC در مقابل DC'),
+    { level: 2, variant: 'section' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('### چرا برق DC داخل گوشی باید «تمیز و بدون ریپل» باشد؟'),
+    { level: 3, variant: 'aside' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('### ۱. رسانایی الکتریکی'),
+    { level: 3, variant: 'pillar' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('#### زیرشاخه فنی'),
+    { level: 4, variant: 'minor' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('## جمع‌بندی فصل'),
+    { level: 2, variant: 'summary' }
+  );
+  assert.deepEqual(
+    classifyTextBlockHeadingMeta('## خودآزمایی'),
+    { level: 2, variant: 'quiz' }
+  );
+  // Multi-line block or plain prose is never misclassified as a standalone heading
+  assert.equal(
+    classifyTextBlockHeadingMeta('### تیتر\nمتن پاراگراف'),
+    null
+  );
+  assert.equal(classifyTextBlockHeadingMeta('یک پاراگراف معمولی توضیحی.'), null);
+
+  const sequence = [
+    '# فصل ۱: مبانی الکترونیک',
+    '## ۱-۴. برق AC در مقابل DC',
+    'توضیح مقدماتی بخش اول.',
+    '### چرا برق DC داخل گوشی باید «تمیز و بدون ریپل» باشد؟',
+    'پاراگراف اول زیر نکته ویژه.',
+    'پاراگراف دوم زیر نکته ویژه.',
+    '#### تحلیل ریپل',
+    'توضیح سطح چهارم.',
+    '### مفهوم «زمین (Ground یا GND)»',
+    'پاراگراف بخش زمین.',
+    '## جمع‌بندی نهایی',
+    'نکته پایانی فصل.',
+  ];
+
+  const tree = buildHierarchyTree(sequence, classifyTextBlockHeadingMeta);
+  assert.equal(tree.length, 3);
+  assert.equal(tree[0].kind, 'leaf');
+  assert.equal(tree[1].kind, 'group');
+  if (tree[1].kind === 'group') {
+    assert.equal(tree[1].level, 2);
+    assert.equal(tree[1].headingVariant, 'section');
+    assert.equal(tree[1].children.length, 3);
+    assert.equal(tree[1].children[0].kind, 'leaf');
+    assert.equal(tree[1].children[1].kind, 'group');
+    if (tree[1].children[1].kind === 'group') {
+      assert.equal(tree[1].children[1].level, 3);
+      assert.equal(tree[1].children[1].headingVariant, 'aside');
+      assert.equal(tree[1].children[1].children.length, 3);
+      assert.equal(tree[1].children[1].children[2].kind, 'group');
+      if (tree[1].children[1].children[2].kind === 'group') {
+        assert.equal(tree[1].children[1].children[2].level, 4);
+        assert.equal(tree[1].children[1].children[2].headingVariant, 'minor');
+        assert.equal(tree[1].children[1].children[2].children.length, 1);
+      }
+    }
+    assert.equal(tree[1].children[2].kind, 'group');
+    if (tree[1].children[2].kind === 'group') {
+      assert.equal(tree[1].children[2].level, 3);
+      assert.equal(tree[1].children[2].headingVariant, 'topic');
+      assert.equal(tree[1].children[2].children.length, 1);
+    }
+  }
+  assert.equal(tree[2].kind, 'group');
+  if (tree[2].kind === 'group') {
+    assert.equal(tree[2].level, 2);
+    assert.equal(tree[2].headingVariant, 'summary');
+    assert.equal(tree[2].children.length, 1);
+  }
+});
+
+test('chatDeletion removes messages and attachments cleanly while keeping compactedCount and context menu bounds accurate', () => {
+  const baseMem = {
+    ...createEmptyMemory(100),
+    compactedCount: 2,
+  };
+  const msgs: ChatMessage[] = [
+    { id: 'm1', role: 'user', content: 'Old question', createdAt: 1 },
+    { id: 'm2', role: 'assistant', content: 'Old answer', createdAt: 2 },
+    {
+      id: 'm3',
+      role: 'user',
+      content: 'Look at these images',
+      createdAt: 3,
+      attachments: [
+        { id: 'a1', kind: 'image', name: 'img1.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' },
+        { id: 'a2', kind: 'image', name: 'img2.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,BB==' },
+      ],
+    },
+    {
+      id: 'm4',
+      role: 'user',
+      content: '',
+      createdAt: 4,
+      attachments: [
+        { id: 'a3', kind: 'image', name: 'only.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,CC==' },
+      ],
+    },
+  ];
+
+  // Removing a single image from a multi-attachment/text message removes only that attachment
+  const delAtt = removeChatMessageAttachmentWithMemory(msgs, baseMem, 'm3', 'a1');
+  assert.equal(delAtt.deleted, true);
+  assert.equal(delAtt.memoryChanged, false);
+  assert.equal(delAtt.messages.length, 4);
+  assert.deepEqual(delAtt.messages[2].attachments?.map((a) => a.id), ['a2']);
+
+  // Removing the only attachment on an empty-text message deletes the whole message cleanly
+  const delSoleAtt = removeChatMessageAttachmentWithMemory(delAtt.messages, delAtt.memory, 'm4', 'a3');
+  assert.equal(delSoleAtt.deleted, true);
+  assert.equal(delSoleAtt.messages.length, 3);
+  assert.equal(delSoleAtt.memory.compactedCount, 2);
+
+  // Removing an already-compacted message decrements compactedCount so uncompacted active messages don't shift
+  const delOld = removeChatMessageWithMemory(delSoleAtt.messages, delSoleAtt.memory, 'm1');
+  assert.equal(delOld.deleted, true);
+  assert.equal(delOld.memoryChanged, true);
+  assert.equal(delOld.memory.compactedCount, 1);
+  assert.deepEqual(delOld.messages.map((m) => m.id), ['m2', 'm3']);
+
+  // Removing an uncompacted message leaves compactedCount unchanged
+  const delNew = removeChatMessageWithMemory(delOld.messages, delOld.memory, 'm3');
+  assert.equal(delNew.deleted, true);
+  assert.equal(delNew.memoryChanged, false);
+  assert.equal(delNew.memory.compactedCount, 1);
+  assert.deepEqual(delNew.messages.map((m) => m.id), ['m2']);
+
+  // Context menu clamping places popup right near pointer and flips/clamps near viewport edges
+  assert.deepEqual(clampContextMenuPosition(200, 300, 140, 40, 1280, 800), {
+    left: 206,
+    top: 306,
+  });
+  assert.deepEqual(clampContextMenuPosition(1250, 780, 140, 40, 1280, 800), {
+    left: 1104,
+    top: 734,
+  });
+  assert.deepEqual(clampContextMenuPosition(2, 2, 140, 40, 1280, 800), {
+    left: 8,
+    top: 8,
+  });
+});
 
 
 

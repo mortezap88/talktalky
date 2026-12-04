@@ -21,9 +21,10 @@ interface NotesTabProps {
   chatId: string;
   note: NoteData;
   onSaveNote: (chatId: string, nextNote: NoteData) => Promise<void>;
+  onNoteDraftChange?: (chatId: string, nextNote: NoteData) => void;
 }
 
-export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
+export function NotesTab({ chatId, note, onSaveNote, onNoteDraftChange }: NotesTabProps) {
   const [body, setBody] = useState(note.body);
   const [saveFailed, setSaveFailed] = useState(false);
   const [fileNotice, setFileNotice] = useState<string | null>(null);
@@ -38,8 +39,32 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
   const prevChatIdRef = useRef(chatId);
   const latestBodyRef = useRef(note.body);
   const lastSavedBodyRef = useRef(note.body);
+  const metaByChatRef = useRef<
+    Record<string, { title: string; tags: string[]; images?: NoteData['images'] }>
+  >({});
+  metaByChatRef.current[chatId] = {
+    title: note.title,
+    tags: Array.isArray(note.tags) ? note.tags : [],
+    images: note.images,
+  };
+  const buildNoteSnapshot = (
+    targetChatId: string,
+    nextBody: string,
+    updatedAt = Date.now()
+  ): NoteData => {
+    const meta = metaByChatRef.current[targetChatId];
+    return {
+      title: meta?.title || '',
+      body: nextBody,
+      tags: Array.isArray(meta?.tags) ? meta.tags : [],
+      ...(meta?.images && meta.images.length > 0 ? { images: meta.images } : {}),
+      updatedAt,
+    };
+  };
   const onSaveNoteRef = useRef(onSaveNote);
   onSaveNoteRef.current = onSaveNote;
+  const onNoteDraftChangeRef = useRef(onNoteDraftChange);
+  onNoteDraftChangeRef.current = onNoteDraftChange;
 
   const historyRef = useRef<UndoHistory<string>>(createUndoHistory(80));
   const lastTypingBurstRef = useRef<{
@@ -106,6 +131,29 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
     setSaveFailed(false);
   }, [chatId, note.body]);
 
+  const flushPendingSave = (targetChatId = activeChatRef.current) => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (pendingBodyRef.current === null) return;
+    const bodyToSave = pendingBodyRef.current;
+    pendingBodyRef.current = null;
+    lastSavedBodyRef.current = bodyToSave;
+    void onSaveNoteRef
+      .current(targetChatId, buildNoteSnapshot(targetChatId, bodyToSave))
+      .then(() => {
+        if (activeChatRef.current === targetChatId) {
+          setSaveFailed(false);
+        }
+      })
+      .catch(() => {
+        if (activeChatRef.current === targetChatId) {
+          setSaveFailed(true);
+        }
+      });
+  };
+
   useEffect(() => {
     if (!isEditing) {
       nativeUndoDepthRef.current = 0;
@@ -116,6 +164,7 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
     const onGlobalPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!containerRef.current || !target || !containerRef.current.contains(target)) {
+        flushPendingSave(chatId);
         if ((textareaRef.current?.value ?? '').trim()) {
           setIsEditing(false);
         }
@@ -123,12 +172,14 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
     };
     window.addEventListener('pointerdown', onGlobalPointerDown, true);
     return () => window.removeEventListener('pointerdown', onGlobalPointerDown, true);
-  }, [isEditing]);
+  }, [isEditing, chatId]);
 
   const scheduleSave = (nextBody: string, immediate = false) => {
     setSaveFailed(false);
     latestBodyRef.current = nextBody;
     pendingBodyRef.current = nextBody;
+    const now = Date.now();
+    onNoteDraftChangeRef.current?.(chatId, buildNoteSnapshot(chatId, nextBody, now));
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -140,12 +191,7 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
       pendingBodyRef.current = null;
       lastSavedBodyRef.current = bodyToSave;
       try {
-        await onSaveNoteRef.current(targetChatId, {
-          title: '',
-          body: bodyToSave,
-          tags: [],
-          updatedAt: Date.now(),
-        });
+        await onSaveNoteRef.current(targetChatId, buildNoteSnapshot(targetChatId, bodyToSave));
         if (activeChatRef.current === targetChatId) {
           setSaveFailed(false);
         }
@@ -254,12 +300,7 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
         pendingBodyRef.current = null;
         lastSavedBodyRef.current = bodyToSave;
         void onSaveNoteRef
-          .current(mountedChatId, {
-            title: '',
-            body: bodyToSave,
-            tags: [],
-            updatedAt: Date.now(),
-          })
+          .current(mountedChatId, buildNoteSnapshot(mountedChatId, bodyToSave))
           .catch(() => {});
       }
     };
@@ -480,6 +521,7 @@ export function NotesTab({ chatId, note, onSaveNote }: NotesTabProps) {
               scheduleSave(v);
             }}
             onBlur={() => {
+              flushPendingSave(chatId);
               if (body.trim()) {
                 setIsEditing(false);
               }
